@@ -647,6 +647,18 @@ impl SequencerControl {
             .map(usize::from)
     }
 
+    pub(crate) fn logical_note_tracks(&self) -> BTreeMap<usize, Vec<usize>> {
+        self.logical_tracks
+            .lock()
+            .map(|groups| {
+                groups
+                    .iter()
+                    .map(|(&first, group)| (first, group.tracks.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     fn logical_track(&self, first_track: usize) -> Option<LogicalTrackGroup> {
         self.logical_tracks
             .lock()

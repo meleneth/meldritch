@@ -104,6 +104,22 @@ an application shortcut such as `bin/groovebox` or
 `bin/self-reproducing-playground`. Set `MELDRITCH_LUA_ROOT` or
 `MELDRITCH_UI_ROOT` if either checkout is elsewhere.
 
+The terminal header keeps the browser URL visible throughout the performance.
+Applications with an authored server use its configured address. The other
+shortcuts open a loopback listener on an available port, with grouped browser
+controls and sequencer widgets.
+
+Press **F11** for grouped parameters and **F12** for the current screen’s
+instructions. Use **Ctrl–Left/Right** to select a parameter group and
+**PgUp/PgDn** to scroll. Lua screens can add their own instructions with
+`screen:instruction("…")`.
+
+The Stream Deck XL uses the application’s layout when one exists. The shared
+layout uses **PREV/NEXT** for groups and **−/+** to adjust the selected control.
+For the APC mini mk2, **Ctrl–Up/Down** changes fader banks. The first bank is the
+application’s default, and the master fader remains on its assigned control.
+A small tick indicates a mapped fader’s last physical position after it moves.
+
 After building the engine, run `python3 tools/check-applications.py` to load
 and compile every application manifest in the Lua checkout before opening
 audio or MIDI devices. The full run uses the installed plugins and presets.

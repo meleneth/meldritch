@@ -173,7 +173,7 @@ pub enum PlaneControl {
         label: String,
         sequencer: Arc<SequencerControl>,
         track: usize,
-        pattern: usize,
+        pattern: Option<usize>,
         steps: usize,
     },
     Trigger {
@@ -299,6 +299,26 @@ fn parse_note_command(
     })
 }
 
+// An authored step widget can pin a pattern and length. Launcher widgets
+// follow the active pattern and the track's authored length.
+fn step_widget_pattern(
+    sequencer: &SequencerControl,
+    track: usize,
+    pattern: Option<usize>,
+    steps: usize,
+) -> (usize, usize) {
+    pattern.map_or_else(
+        || {
+            let active = sequencer.active_pattern();
+            (
+                active,
+                sequencer.pattern_length(active, track).unwrap_or(steps),
+            )
+        },
+        |pattern| (pattern, steps),
+    )
+}
+
 #[derive(Clone)]
 pub struct Application {
     pub config: ServerConfig,
@@ -336,6 +356,170 @@ impl Application {
             audio_telemetry: None,
             runtime: Rc::new(RefCell::new(PerformanceRuntime::default())),
         }
+    }
+
+    pub(crate) fn for_launcher(
+        lua: &mlua::Lua,
+        name: &str,
+        controls: Vec<(ControlHandle, f64)>,
+        performance: Option<&crate::model::Performance>,
+    ) -> Result<Self, String> {
+        let mut app = Self::new(ServerConfig {
+            port: 0,
+            ..ServerConfig::default()
+        });
+        app.name = name.replace(['-', '_'], " ");
+        app.websocket = Some(WebSocketCallbacks {
+            path: "/performance".into(),
+            connected: None,
+            message: None,
+            disconnected: None,
+        });
+        let role = "performer".to_owned();
+        app.roles
+            .borrow_mut()
+            .insert(role.clone(), Role { controls: None });
+        app.anonymous_role = Some(role.clone());
+
+        let handle_by_id = controls
+            .iter()
+            .map(|(handle, _)| (handle.id(), handle))
+            .collect::<BTreeMap<_, _>>();
+        let panel = crate::panel::Panel::new(controls.clone());
+        for (index, group) in panel.groups().into_iter().enumerate() {
+            let id = format!("controls-{index:03}");
+            let mut plane = ControlPlane {
+                id: id.clone(),
+                label: group.label,
+                layout: None,
+                roles: BTreeSet::from([role.clone()]),
+                read_only_roles: BTreeSet::new(),
+                controls: Vec::new(),
+            };
+            for index in group.indices {
+                let row = &panel.rows()[index];
+                let handle = handle_by_id[row.id()];
+                let (min, max) = handle.range();
+                if min >= max {
+                    continue;
+                }
+                let (widget, kind) = match handle.target().name.as_str() {
+                    "bypass" | "mute" | "enabled" if min == 0.0 && max == 1.0 => {
+                        ("toggle", ControlKind::Toggle)
+                    }
+                    "level" | "volume" | "gain" => ("fader", ControlKind::Continuous),
+                    _ => ("knob", ControlKind::Continuous),
+                };
+                let target = row.id().to_owned();
+                let label = row.label().to_owned();
+                app.controls.insert(
+                    target.clone(),
+                    PerformanceControl {
+                        name: target.clone(),
+                        label: label.clone(),
+                        group: Some(id.clone()),
+                        kind,
+                        target: target.clone(),
+                        min,
+                        max,
+                        choices: Vec::new(),
+                        changed: None,
+                    },
+                );
+                plane.controls.push(PlaneControl::Range {
+                    id: target.clone(),
+                    label,
+                    target,
+                    kind: widget,
+                    min,
+                    max,
+                    scale: if handle.scale() == crate::model::ControlScale::Logarithmic {
+                        "log".into()
+                    } else {
+                        "linear".into()
+                    },
+                    unit: None,
+                });
+            }
+            if !plane.controls.is_empty() {
+                app.planes.borrow_mut().insert(id, plane);
+            }
+        }
+
+        if let Some(performance) = performance {
+            let sequence = Arc::clone(&performance.sequencer);
+            let transport = Arc::clone(&sequence);
+            let callback = lua
+                .create_function(move |_, ()| {
+                    transport.toggle_transport();
+                    Ok(())
+                })
+                .map_err(|error| error.to_string())?;
+            let id = "transport".to_owned();
+            let controls = vec![
+                PlaneControl::Trigger {
+                    id: "play-stop".into(),
+                    label: "Play / stop".into(),
+                    callback,
+                    serial: Rc::new(Cell::new(0)),
+                },
+                PlaneControl::Patterns {
+                    id: "patterns".into(),
+                    label: "Patterns".into(),
+                    sequencer: Arc::clone(&sequence),
+                    default_boundary: "bar".into(),
+                },
+            ];
+            app.planes.borrow_mut().insert(
+                id.clone(),
+                ControlPlane {
+                    id,
+                    label: "Sequencer".into(),
+                    layout: None,
+                    roles: BTreeSet::from([role.clone()]),
+                    read_only_roles: BTreeSet::new(),
+                    controls,
+                },
+            );
+            let note_tracks = sequence.logical_note_tracks();
+            for (track, name) in sequence.track_names().into_iter().enumerate() {
+                let widget = if let Some(voices) = note_tracks.get(&track) {
+                    PlaneControl::PianoRoll {
+                        id: "notes".into(),
+                        label: name.clone(),
+                        sequencer: Arc::clone(&sequence),
+                        tracks: voices.clone(),
+                        steps: sequence.steps,
+                        pitch_min: 0,
+                        pitch_max: 127,
+                    }
+                } else if note_tracks.values().any(|voices| voices.contains(&track)) {
+                    continue;
+                } else {
+                    PlaneControl::Steps {
+                        id: "steps".into(),
+                        label: name.clone(),
+                        sequencer: Arc::clone(&sequence),
+                        track,
+                        pattern: None,
+                        steps: sequence.steps,
+                    }
+                };
+                let id = format!("track-{track:02}");
+                app.planes.borrow_mut().insert(
+                    id.clone(),
+                    ControlPlane {
+                        id,
+                        label: name,
+                        layout: None,
+                        roles: BTreeSet::from([role.clone()]),
+                        read_only_roles: BTreeSet::new(),
+                        controls: vec![widget],
+                    },
+                );
+            }
+        }
+        Ok(app)
     }
 
     pub fn set_audio_telemetry(&mut self, telemetry: crate::device::AudioTelemetry) {
@@ -522,7 +706,10 @@ impl Application {
                             unit,
                             ..
                         } => json!({"id":id,"label":label,"kind":kind,"min":min,"max":max,"scale":scale,"unit":unit}),
-                        PlaneControl::Steps { id,label,steps,.. } => json!({"id":id,"label":label,"kind":"step_sequencer","step_count":steps}),
+                        PlaneControl::Steps { id,label,sequencer,track,pattern,steps } => {
+                            let (_, steps) = step_widget_pattern(sequencer, *track, *pattern, *steps);
+                            json!({"id":id,"label":label,"kind":"step_sequencer","step_count":steps})
+                        },
                         PlaneControl::Trigger { id,label,.. } => json!({"id":id,"label":label,"kind":"trigger"}),
                         PlaneControl::PianoRoll { id,label,steps,pitch_min,pitch_max,tracks,sequencer } => {
                             let step_count=sequencer.pattern_length(sequencer.active_pattern(),tracks[0]).unwrap_or(*steps);
@@ -632,8 +819,10 @@ impl Application {
                         steps,
                         ..
                     } => {
-                        let authored = sequencer.pattern_at(*pattern).unwrap_or_default();
-                        let enabled = (0..*steps)
+                        let (pattern, steps) =
+                            step_widget_pattern(sequencer, *track, *pattern, *steps);
+                        let authored = sequencer.pattern_at(pattern).unwrap_or_default();
+                        let enabled = (0..steps)
                             .map(|step| authored.velocities[*track][step] > 0.0)
                             .collect::<Vec<_>>();
                         (
@@ -821,6 +1010,7 @@ impl Application {
                     ..
                 },
             ) => {
+                let (pattern, steps) = step_widget_pattern(&sequencer, track, pattern, steps);
                 let step = message
                     .get("step")
                     .and_then(Value::as_u64)
@@ -1102,12 +1292,13 @@ impl Application {
                         steps,
                         ..
                     } => {
-                        let authored = sequencer.pattern_at(*pattern).unwrap_or_default();
-                        let mut value = sequencer.current_step() as u64;
-                        for step in 0..(*steps).min(56) {
-                            if authored.velocities[*track][step] > 0.0 {
-                                value |= 1_u64 << (step + 8);
-                            }
+                        let (pattern, steps) =
+                            step_widget_pattern(sequencer, *track, *pattern, *steps);
+                        let authored = sequencer.pattern_at(pattern).unwrap_or_default();
+                        let mut value = ((pattern as u64) << 32) | sequencer.current_step() as u64;
+                        for velocity in &authored.velocities[*track][..steps] {
+                            value =
+                                value.wrapping_mul(1_099_511_628_211) ^ u64::from(*velocity > 0.0);
                         }
                         (format!("{}/{}", plane.id, id), value)
                     }

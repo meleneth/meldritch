@@ -11,7 +11,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
     thread,
@@ -22,11 +22,91 @@ use elgato_streamdeck::{StreamDeckInput, info::Kind};
 use font8x8::UnicodeFonts;
 use image::{DynamicImage, Rgb, RgbImage};
 
-use crate::panel::Panel;
+use crate::panel::{Gesture, Panel};
 use crate::{
     compiler::ControlHandle,
-    model::{ControlSurface, Performance, SurfaceAction, SurfaceButton, SurfaceButtonMode},
+    model::{
+        ControlPage, ControlSurface, Performance, SurfaceAction, SurfaceButton, SurfaceButtonMode,
+    },
 };
+
+pub(crate) fn default_surface(panel: &Panel, transport: bool) -> Option<ControlSurface> {
+    let rows = panel.rows();
+    if rows.is_empty() && !transport {
+        return None;
+    }
+    let groups = panel.groups();
+    let count = groups.len().max(1);
+    let button = |index: u8, label: &str, action| SurfaceButton {
+        id: index.to_string(),
+        index,
+        label: label.into(),
+        icon: None,
+        color: [20, 40, 70],
+        active_color: [20, 120, 80],
+        mode: SurfaceButtonMode::Momentary,
+        press: Some(action),
+        release: None,
+    };
+    let pages = (0..count)
+        .map(|page| {
+            let mut buttons = groups
+                .get(page)
+                .into_iter()
+                .flat_map(|group| &group.indices)
+                .enumerate()
+                .map(|(index, &row)| {
+                    button(
+                        index as u8,
+                        rows[row].label(),
+                        SurfaceAction::Command(format!("control:select:{}", rows[row].id())),
+                    )
+                })
+                .collect::<Vec<_>>();
+            if count > 1 {
+                buttons.push(button(
+                    24,
+                    "PREV",
+                    SurfaceAction::Page(((page + count - 1) % count).to_string()),
+                ));
+                buttons.push(button(
+                    25,
+                    "NEXT",
+                    SurfaceAction::Page(((page + 1) % count).to_string()),
+                ));
+            }
+            if !rows.is_empty() {
+                for (index, label, command) in
+                    [(26, "-", "control:decrease"), (27, "+", "control:increase")]
+                {
+                    buttons.push(button(index, label, SurfaceAction::Command(command.into())));
+                }
+            }
+            if transport {
+                buttons.push(button(
+                    30,
+                    "PLAY",
+                    SurfaceAction::Command("transport".into()),
+                ));
+                buttons.push(button(
+                    31,
+                    "RESET",
+                    SurfaceAction::Command("restart".into()),
+                ));
+            }
+            ControlPage {
+                id: page.to_string(),
+                buttons,
+            }
+        })
+        .collect();
+    Some(ControlSurface {
+        id: "default".into(),
+        device: "stream_deck_xl".into(),
+        initial_page: "0".into(),
+        pages,
+    })
+}
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct ButtonVisual {
@@ -159,7 +239,17 @@ impl SurfaceRuntime {
             Some(SurfaceAction::Refresh) => self.invalidated = true,
             Some(SurfaceAction::Page(page)) => self.page.clone_from(page),
             Some(SurfaceAction::Command(command)) => {
-                if let Some(id) = command.strip_prefix("control:select:") {
+                if matches!(command.as_str(), "control:decrease" | "control:increase") {
+                    let gesture = if command == "control:decrease" {
+                        Gesture::Decrease
+                    } else {
+                        Gesture::Increase
+                    };
+                    self.focus
+                        .as_mut()
+                        .ok_or("surface adjustment requires a control panel")?
+                        .apply(gesture)?;
+                } else if let Some(id) = command.strip_prefix("control:select:") {
                     self.focus
                         .as_ref()
                         .ok_or("surface control selection requires a performance focus")?
@@ -216,6 +306,13 @@ impl SurfaceRuntime {
             return Some(
                 bank.parse::<usize>().ok() == Some(mapping.fader_bank.load(Ordering::Acquire)),
             );
+        }
+        if matches!(button.press.as_ref(), Some(SurfaceAction::Command(command)) if command == "transport")
+        {
+            return self
+                .performance
+                .as_ref()
+                .map(|performance| performance.sequencer.playing());
         }
         let SurfaceAction::Control { id, value } = button.press.as_ref()? else {
             return None;
@@ -355,6 +452,7 @@ pub struct StreamDeckSession {
     stop: Arc<AtomicBool>,
     dropped_inputs: Arc<AtomicU64>,
     thread: Option<thread::JoinHandle<Result<(), String>>>,
+    status: Arc<AtomicU8>,
 }
 
 impl StreamDeckSession {
@@ -365,8 +463,16 @@ impl StreamDeckSession {
         let worker_stop = Arc::clone(&stop);
         let dropped_inputs = Arc::new(AtomicU64::new(0));
         let worker_drops = Arc::clone(&dropped_inputs);
+        let status = Arc::new(AtomicU8::new(0));
+        let worker_status = Arc::clone(&status);
         let thread = thread::spawn(move || {
-            hardware_worker(worker_stop, input_tx, presentation_rx, worker_drops)
+            hardware_worker(
+                worker_stop,
+                input_tx,
+                presentation_rx,
+                worker_drops,
+                worker_status,
+            )
         });
         Self {
             runtime,
@@ -375,6 +481,7 @@ impl StreamDeckSession {
             stop,
             dropped_inputs,
             thread: Some(thread),
+            status,
         }
     }
 
@@ -394,6 +501,14 @@ impl StreamDeckSession {
         Ok(())
     }
 
+    pub(crate) fn status(&self) -> &'static str {
+        match self.status.load(Ordering::Relaxed) {
+            1 => "access unavailable",
+            2 => "connected",
+            _ => "searching",
+        }
+    }
+
     pub fn dropped_inputs(&self) -> u64 {
         self.dropped_inputs.load(Ordering::Relaxed)
     }
@@ -404,6 +519,7 @@ fn hardware_worker(
     input: SyncSender<ButtonEdge>,
     presentation: Receiver<Presentation>,
     dropped_inputs: Arc<AtomicU64>,
+    status: Arc<AtomicU8>,
 ) -> Result<(), String> {
     let mut visuals: [Option<ButtonVisual>; 32] = std::array::from_fn(|_| None);
     while !stop.load(Ordering::Acquire) {
@@ -413,6 +529,7 @@ fn hardware_worker(
             }
         }
         let Ok(mut hid) = elgato_streamdeck::new_hidapi() else {
+            status.store(1, Ordering::Relaxed);
             thread::sleep(Duration::from_secs(1));
             continue;
         };
@@ -421,13 +538,16 @@ fn hardware_worker(
             .into_iter()
             .find(|(kind, _)| matches!(kind, Kind::Xl | Kind::XlV2 | Kind::XlV2Module));
         let Some((kind, serial)) = candidate else {
+            status.store(0, Ordering::Relaxed);
             thread::sleep(Duration::from_secs(1));
             continue;
         };
         let Ok(deck) = elgato_streamdeck::StreamDeck::connect(&hid, kind, &serial) else {
+            status.store(1, Ordering::Relaxed);
             thread::sleep(Duration::from_secs(1));
             continue;
         };
+        status.store(2, Ordering::Relaxed);
         let _ = deck.set_brightness(70);
         let mut buttons = vec![false; usize::from(kind.key_count())];
         let mut connected = true;
@@ -476,6 +596,18 @@ fn hardware_worker(
                 Ok(StreamDeckInput::NoData) => {}
                 Ok(_) => {}
                 Err(_) => connected = false,
+            }
+        }
+        for (index, pressed) in buttons.into_iter().enumerate() {
+            if pressed
+                && input
+                    .try_send(ButtonEdge {
+                        index: index as u8,
+                        pressed: false,
+                    })
+                    .is_err()
+            {
+                dropped_inputs.fetch_add(1, Ordering::Relaxed);
             }
         }
         if connected && stop.load(Ordering::Acquire) {

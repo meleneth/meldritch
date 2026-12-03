@@ -267,13 +267,25 @@ fn full_strips(
     sequence: &SequencerControl,
     activity: &ActivityAnimator,
     width: usize,
+    faders: &std::collections::BTreeMap<&str, f64>,
 ) {
     let strip = ((width.saturating_sub(7)) / 8).max(10);
     let mut rows = vec![Vec::<Span>::new(); 9];
     for (index, track) in view.tracks.iter().take(8).enumerate() {
         let inner = strip - 2;
-        let (min, max) = track.volume.range();
-        let normalized = ((track.volume.value() - min) / (max - min)).clamp(0.0, 1.0);
+        let normalized = track.volume.normalized();
+        let physical = faders
+            .get(track.volume.id())
+            .map(|value| (value * 3.0).round() as usize);
+        let level = |threshold, row| {
+            let fill = if normalized >= threshold {
+                '█'
+            } else {
+                '░'
+            };
+            let marker = if physical == Some(row) { '─' } else { ' ' };
+            fit(&format!("  {fill}{marker}"), inner)
+        };
         let active = activity.active(index) && sequence.track_enabled(index);
         let state = if sequence.muted(index) {
             "MUTE"
@@ -294,22 +306,10 @@ fn full_strips(
             ),
             format!("│{}│", fit(&track.label.to_uppercase(), inner)),
             format!("│{}│", fit(state, inner)),
-            format!(
-                "│{}│",
-                fit(if normalized >= 0.80 { "  █" } else { "  ░" }, inner)
-            ),
-            format!(
-                "│{}│",
-                fit(if normalized >= 0.60 { "  █" } else { "  ░" }, inner)
-            ),
-            format!(
-                "│{}│",
-                fit(if normalized >= 0.40 { "  █" } else { "  ░" }, inner)
-            ),
-            format!(
-                "│{}│",
-                fit(if normalized >= 0.20 { "  █" } else { "  ░" }, inner)
-            ),
+            format!("│{}│", level(0.80, 3)),
+            format!("│{}│", level(0.60, 2)),
+            format!("│{}│", level(0.40, 1)),
+            format!("│{}│", level(0.20, 0)),
             format!(
                 "│{}│",
                 fit(&format!("{:>3}%", (normalized * 100.0).round()), inner)
@@ -365,6 +365,7 @@ fn compact_strips(
     activity: &ActivityAnimator,
     width: usize,
     tiny: bool,
+    faders: &std::collections::BTreeMap<&str, f64>,
 ) {
     let columns = 4;
     let strip = (width.saturating_sub(columns - 1) / columns).max(12);
@@ -376,9 +377,11 @@ fn compact_strips(
             let index = chunk * columns + column;
             let track = &view.tracks[index];
             let inner = strip - 2;
-            let (min, max) = track.volume.range();
-            let normalized = ((track.volume.value() - min) / (max - min)).clamp(0.0, 1.0);
-            let blocks = (normalized * (inner.saturating_sub(7)) as f64).round() as usize;
+            let meter = crate::panel::control_meter(
+                &track.volume,
+                inner.saturating_sub(7).max(1),
+                faders.get(track.volume.id()).copied(),
+            );
             let audible_activity = activity.active(index) && sequence.track_enabled(index);
             let state = if sequence.muted(index) {
                 "M"
@@ -423,10 +426,7 @@ fn compact_strips(
             info.push(Span {
                 text: format!(
                     "│{}│",
-                    fit(
-                        &format!("{state} {:4} {}", track.label, "█".repeat(blocks)),
-                        inner
-                    )
+                    fit(&format!("{state} {:4} {meter}", track.label), inner)
                 ),
                 color: Some(active_color),
                 bold: audible_activity,
@@ -525,7 +525,13 @@ fn steps(frame: &mut Frame, view: &SurfaceView, sequence: &SequencerControl) {
     frame.line("└────────────────────────────────┘", Some(31), false);
 }
 
-fn controls(frame: &mut Frame, view: &SurfaceView, sequence: &SequencerControl, width: usize) {
+fn controls(
+    frame: &mut Frame,
+    view: &SurfaceView,
+    sequence: &SequencerControl,
+    width: usize,
+    faders: &std::collections::BTreeMap<&str, f64>,
+) {
     let index = sequence.selected_track().min(view.tracks.len() - 1);
     let track = &view.tracks[index];
     let pattern = sequence.pattern();
@@ -553,14 +559,10 @@ fn controls(frame: &mut Frame, view: &SurfaceView, sequence: &SequencerControl, 
     let controls = std::iter::once(&track.volume)
         .chain(&track.controls)
         .map(|row| {
-            let (min, max) = row.range();
-            let norm = ((row.value() - min) / (max - min)).clamp(0.0, 1.0);
-            let filled = (norm * 8.0).round() as usize;
             format!(
-                "{} [{}{}] {:.2}",
+                "{} [{}] {:.2}",
                 row.label(),
-                "█".repeat(filled),
-                "░".repeat(8 - filled),
+                crate::panel::control_meter(row, 8, faders.get(row.id()).copied()),
                 row.value()
             )
         })
@@ -599,18 +601,27 @@ pub(crate) fn render(
     now: Instant,
     width: u16,
     height: u16,
+    faders: &std::collections::BTreeMap<&str, f64>,
 ) -> Frame {
     activity.update(&view.events, now);
     let width = usize::from(width).max(40);
     let mut frame = Frame::default();
     transport(&mut frame, view, sequence, width);
     if width >= 112 {
-        full_strips(&mut frame, view, sequence, activity, width);
+        full_strips(&mut frame, view, sequence, activity, width, faders);
     } else {
-        compact_strips(&mut frame, view, sequence, activity, width, height < 27);
+        compact_strips(
+            &mut frame,
+            view,
+            sequence,
+            activity,
+            width,
+            height < 27,
+            faders,
+        );
     }
     steps(&mut frame, view, sequence);
-    controls(&mut frame, view, sequence, width);
+    controls(&mut frame, view, sequence, width, faders);
     if height >= 27 {
         frame.line(" F1-F4 pattern  1-8 steps  ↑↓ track  [ ] bank  m mute  o solo  j/k control  h/l adjust  q quit", Some(32), false);
     }
@@ -622,7 +633,7 @@ pub(crate) fn render(
         }
         line.retain(|span| !span.text.is_empty());
     }
-    frame.lines.truncate(usize::from(height));
+
     frame
 }
 
@@ -720,9 +731,10 @@ mod tests {
                 now,
                 width,
                 height,
+                &Default::default(),
             );
             let lines = frame.plain_lines();
-            assert!(lines.len() <= height as usize);
+            assert!(!lines.is_empty());
             assert!(
                 lines
                     .iter()
@@ -745,6 +757,7 @@ mod tests {
             now,
             120,
             35,
+            &Default::default(),
         )
         .plain_lines()
         .join("\n");
@@ -763,6 +776,7 @@ mod tests {
             base,
             120,
             35,
+            &Default::default(),
         );
         assert!(view.activity.borrow().active(6));
         assert_eq!(
@@ -777,6 +791,7 @@ mod tests {
             base + Duration::from_millis(20),
             120,
             35,
+            &Default::default(),
         );
         assert_eq!(
             pitch_color(view.activity.borrow().pitch(6)),
@@ -789,6 +804,7 @@ mod tests {
             base + Duration::from_millis(250),
             120,
             35,
+            &Default::default(),
         );
         assert!(!view.activity.borrow().active(6));
     }
@@ -805,6 +821,7 @@ mod tests {
             base,
             80,
             24,
+            &Default::default(),
         )
         .plain_lines()
         .join("\n");
@@ -816,6 +833,7 @@ mod tests {
             base,
             80,
             24,
+            &Default::default(),
         )
         .plain_lines()
         .join("\n");

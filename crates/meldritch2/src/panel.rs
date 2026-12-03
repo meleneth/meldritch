@@ -31,6 +31,27 @@ pub(crate) struct PickupState {
     direction: Option<std::cmp::Ordering>,
 }
 
+pub(crate) struct ControlGroup {
+    pub label: String,
+    pub indices: Vec<usize>,
+}
+
+pub(crate) fn control_meter(row: &ControlRow, width: usize, physical: Option<f64>) -> String {
+    let filled = (row.normalized() * width as f64).round() as usize;
+    let marker = physical.map(|position| (position * (width - 1) as f64).round() as usize);
+    (0..width)
+        .map(|index| {
+            if marker == Some(index) {
+                '│'
+            } else if index < filled {
+                '━'
+            } else {
+                '─'
+            }
+        })
+        .collect()
+}
+
 #[derive(Clone)]
 pub struct ControlRow {
     handle: ControlHandle,
@@ -129,6 +150,40 @@ impl Panel {
             selected,
             pickup,
         }
+    }
+
+    pub(crate) fn groups(&self) -> Vec<ControlGroup> {
+        let mut modules = Vec::<ControlGroup>::new();
+        for (index, row) in self.rows.iter().enumerate() {
+            let module = &row.target().module;
+            if let Some(group) = modules.iter_mut().find(|group| group.label == *module) {
+                group.indices.push(index);
+            } else {
+                modules.push(ControlGroup {
+                    label: module.clone(),
+                    indices: vec![index],
+                });
+            }
+        }
+        modules
+            .into_iter()
+            .flat_map(|module| {
+                let count = module.indices.len().div_ceil(12);
+                module
+                    .indices
+                    .chunks(12)
+                    .enumerate()
+                    .map(|(part, indices)| ControlGroup {
+                        label: if count > 1 {
+                            format!("{} {}", module.label.replace(['_', '-'], " "), part + 1)
+                        } else {
+                            module.label.replace(['_', '-'], " ")
+                        },
+                        indices: indices.to_vec(),
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
     }
 
     pub fn rows(&self) -> &[ControlRow] {

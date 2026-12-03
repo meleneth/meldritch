@@ -467,6 +467,9 @@ fn main() {
                 } else {
                     None
                 };
+                if std::env::var_os("MELDRITCH_LAUNCHER_APP").is_some() {
+                    output.add_launcher_fader_banks();
+                }
                 let performance_result = output.start().and_then(|_| {
                     tui::perform(
                         &output,

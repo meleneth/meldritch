@@ -84,9 +84,9 @@ need_ui_build=0
 [[ -f "$UI_ROOT/dist/index.html" ]] || need_ui_build=1
 
 if (( ! need_ui_build )); then
-  if find "$UI_ROOT/src" "$UI_ROOT/public" \
+  if [[ -n "$(find "$UI_ROOT/src" "$UI_ROOT/public" \
     -type f -newer "$UI_ROOT/dist/index.html" \
-    -print -quit 2>/dev/null | grep -q .; then
+    -print -quit 2>/dev/null)" ]]; then
     need_ui_build=1
   fi
 
@@ -117,6 +117,7 @@ fi
 [[ -f "$UI_ROOT/dist/index.html" ]] ||
   fail 'UI build did not produce dist/index.html'
 
+export MELDRITCH_LAUNCHER_APP="$shortcut"
 export MELDRITCH_UI_DIST="$UI_ROOT/dist"
 export MELDRITCH_LUA_CATALOG="$LUA_ROOT/libraries/catalog.json"
 
@@ -124,9 +125,6 @@ case "$shortcut" in
   self-reproducing-playground)
     export MELDRITCH_PLAYGROUND_NATIVE_ONLY="${MELDRITCH_PLAYGROUND_NATIVE_ONLY:-1}"
     export MELDRITCH_PLAYGROUND_SOURCE="${MELDRITCH_PLAYGROUND_SOURCE:-$APP/main.lua}"
-    ;;
-  serum-playground)
-    printf 'Browser: http://127.0.0.1:8080/#credential=%s\n\n' "${MELDRITCH_SERUM_TOKEN:-serum-playground}"
     ;;
 esac
 

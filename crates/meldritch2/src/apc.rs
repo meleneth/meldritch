@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
     thread,
@@ -734,6 +734,7 @@ fn shutdown_animation(output: &mut MidiOutputConnection) -> Result<(), String> {
 }
 
 pub struct ApcSession {
+    faders: Arc<[AtomicU8; 9]>,
     stop: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<Result<(), String>>>,
 }
@@ -839,6 +840,8 @@ impl ApcSession {
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
+        let faders = Arc::new(std::array::from_fn(|_| AtomicU8::new(128)));
+        let worker_faders = Arc::clone(&faders);
         let thread = thread::spawn(move || {
             let (values, enabled) = value_board_handles(&board, &controls).map_err(|error| {
                 eprintln!("APC ValueSequencer setup failed: {error}");
@@ -878,6 +881,9 @@ impl ApcSession {
                         alternate.as_ref().map(|(v, e)| (v, e)).unwrap_or((&values, &enabled))
                     } else { (&values, &enabled) };
                     while let Ok(event) = rx.try_recv() {
+                        if let Input::Fader(index, value) = event {
+                            worker_faders[usize::from(index)].store(value, Ordering::Relaxed);
+                        }
                         let result = if let Input::Fader(8, value) = event {
                             publish_value_board_master(master.as_ref(), value)
                         } else if let Input::Grid(cell, true) = event {
@@ -899,6 +905,9 @@ impl ApcSession {
                     }
                     thread::sleep(Duration::from_millis(25));
                 }
+                for fader in worker_faders.iter() {
+                    fader.store(128, Ordering::Relaxed);
+                }
                 if worker_stop.load(Ordering::Acquire) {
                     return shutdown_animation(&mut output);
                 }
@@ -908,6 +917,7 @@ impl ApcSession {
         Self {
             stop,
             thread: Some(thread),
+            faders,
         }
     }
 
@@ -918,6 +928,8 @@ impl ApcSession {
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
+        let faders = Arc::new(std::array::from_fn(|_| AtomicU8::new(128)));
+        let worker_faders = Arc::clone(&faders);
         let thread = thread::spawn(move || {
             let mut state = GridController::new();
             let sequence = Arc::clone(&performance.sequencer);
@@ -936,13 +948,19 @@ impl ApcSession {
                     }
                 };
                 state.sent = None;
-                if let Err(error) = refresh(&mut output, &sequence, &mut state, performance.apc.as_ref()) {
+                state.fader_pickups.fill(FaderPickup::default());
+                if let Err(error) =
+                    refresh(&mut output, &sequence, &mut state, performance.apc.as_ref())
+                {
                     eprintln!("APC initial LED refresh failed: {error}");
                     thread::sleep(Duration::from_secs(1));
                     continue;
                 }
                 while !worker_stop.load(Ordering::Acquire) {
                     while let Ok(event) = rx.try_recv() {
+                        if let Input::Fader(index, value) = event {
+                            worker_faders[usize::from(index)].store(value, Ordering::Relaxed);
+                        }
                         let result = if let Some(mapping) = &performance.apc {
                             apply_authored(&mut state, event, &sequence, mapping, &handles)
                         } else {
@@ -967,6 +985,9 @@ impl ApcSession {
                     }
                     thread::sleep(Duration::from_millis(25));
                 }
+                for fader in worker_faders.iter() {
+                    fader.store(128, Ordering::Relaxed);
+                }
                 if worker_stop.load(Ordering::Acquire) {
                     return shutdown_animation(&mut output);
                 }
@@ -976,7 +997,13 @@ impl ApcSession {
         Self {
             stop,
             thread: Some(thread),
+            faders,
         }
+    }
+
+    pub(crate) fn fader_position(&self, index: usize) -> Option<f64> {
+        let value = self.faders[index].load(Ordering::Relaxed);
+        (value <= 127).then(|| f64::from(value) / 127.0)
     }
 
     pub fn begin_shutdown(&self) {
@@ -1110,11 +1137,15 @@ fn apply_authored(
         }
         Input::Grid(_, false) => Ok(()),
         Input::Fader(index, value) => {
+            sync_fader_bank(state, mapping);
             let id = if index == 8 {
                 &mapping.master_control
             } else {
                 &mapping.fader_banks[state.fader_bank][usize::from(index)]
             };
+            if id.is_empty() {
+                return Ok(());
+            }
             let (handle, authored_value) = handles
                 .get(id)
                 .ok_or_else(|| format!("APC fader targets unknown control '{id}'"))?;

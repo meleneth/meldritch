@@ -61,6 +61,7 @@ pub(crate) struct ScreenView {
     pub id: String,
     pub title: String,
     pub widgets: Vec<WidgetView>,
+    pub instructions: Vec<String>,
     pub selected: Option<usize>,
     pub value_step: usize,
     pub drum_lane: usize,
@@ -211,6 +212,7 @@ impl ScreenPanel {
             }
             let selected = widgets.iter().position(WidgetView::selectable);
             views.push(ScreenView {
+                instructions: screen.instructions.clone(),
                 id: screen.id.clone(),
                 title: screen.title.clone(),
                 widgets,

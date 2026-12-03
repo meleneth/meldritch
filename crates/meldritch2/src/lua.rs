@@ -811,7 +811,7 @@ impl UserData for LuaWebPlane {
                 label,
                 sequencer: Arc::clone(&native.control),
                 track: track_index,
-                pattern: pattern_index,
+                pattern: Some(pattern_index),
                 steps,
             });
             Ok(())
@@ -1740,8 +1740,12 @@ function meldritch.graph()
   end
   function graph:screen(id, title)
     assert(type(id) == "string" and type(title) == "string", "screen ID and title must be strings")
-    local screen = { id = id, title = title, widgets = {}, subscriptions = {},
+    local screen = { id = id, title = title, widgets = {}, instructions = {}, subscriptions = {},
       mount_callback = nil, unmount_callback = nil }
+    function screen:instruction(text)
+      assert(type(text) == "string", "instruction text must be a string")
+      table.insert(self.instructions, text)
+    end
     function screen:label(text)
       assert(type(text) == "string", "label text must be a string")
       table.insert(self.widgets, { kind = "label", text = text })
@@ -3160,6 +3164,23 @@ pub struct EventOwner {
 }
 
 impl EventOwner {
+    pub(crate) fn enable_launcher_server(
+        &mut self,
+        output: &crate::device::DeviceOutput,
+    ) -> Result<(), String> {
+        if self.web_application.is_none()
+            && let Some(name) = std::env::var_os("MELDRITCH_LAUNCHER_APP")
+        {
+            self.web_application = Some(crate::web::Application::for_launcher(
+                &self.lua,
+                &name.to_string_lossy(),
+                output.controls(),
+                output.performance(),
+            )?);
+        }
+        Ok(())
+    }
+
     pub fn set_audio_telemetry(&mut self, telemetry: crate::device::AudioTelemetry) {
         if let Some((_, executor)) = &mut self.web_runtime {
             executor.update_audio_telemetry(telemetry);
@@ -4538,6 +4559,10 @@ fn graph_from_table(table: Table) -> Result<Graph, String> {
             id: screen.get("id").map_err(|e| e.to_string())?,
             title: screen.get("title").map_err(|e| e.to_string())?,
             widgets: parsed,
+            instructions: screen
+                .get::<Option<Vec<String>>>("instructions")
+                .map_err(|e| e.to_string())?
+                .unwrap_or_default(),
         });
     }
     if let Some(navigation) = table

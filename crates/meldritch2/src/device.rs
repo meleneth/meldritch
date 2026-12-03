@@ -572,6 +572,39 @@ impl DeviceOutput {
     pub fn navigation(&self) -> Option<&Navigation> {
         self.navigation.as_ref()
     }
+    /// Add opt-in parameter banks after the application’s main APC bank.
+    pub fn add_launcher_fader_banks(&mut self) {
+        let Some(mapping) = self
+            .performance
+            .as_mut()
+            .and_then(|performance| performance.apc.as_mut())
+            .filter(|mapping| mapping.fader_banks.len() == 1)
+        else {
+            return;
+        };
+        let panel = crate::panel::Panel::new(self.focus_controls.clone());
+        for group in panel.groups() {
+            let ids = group
+                .indices
+                .iter()
+                .map(|&index| &panel.rows()[index])
+                .filter(|row| row.id() != mapping.master_control && row.range().0 < row.range().1)
+                .map(|row| row.id())
+                .collect::<Vec<_>>();
+            for chunk in ids.chunks(8) {
+                if chunk
+                    .iter()
+                    .all(|id| mapping.fader_controls.iter().any(|existing| existing == id))
+                {
+                    continue;
+                }
+                mapping.fader_banks.push(std::array::from_fn(|index| {
+                    chunk.get(index).copied().unwrap_or_default().to_owned()
+                }));
+            }
+        }
+    }
+
     pub fn performance(&self) -> Option<&Performance> {
         self.performance.as_ref()
     }

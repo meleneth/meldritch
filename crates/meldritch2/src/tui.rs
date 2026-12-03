@@ -1,6 +1,8 @@
 use std::{
     cell::RefCell,
+    collections::BTreeMap,
     io::{BufWriter, Write, stdout},
+    net::SocketAddr,
     time::{Duration, Instant},
 };
 
@@ -10,8 +12,8 @@ use crossterm::{
     execute, queue,
     style::{Attribute, Color, Print, ResetColor, SetAttribute, SetForegroundColor},
     terminal::{
-        self, BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate,
-        EnterAlternateScreen, LeaveAlternateScreen,
+        self, BeginSynchronizedUpdate, Clear, ClearType, DisableLineWrap, EnableLineWrap,
+        EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
     },
 };
 
@@ -20,7 +22,7 @@ use crate::{
     midi::{TimedMidiError, TimedMidiRouter},
     midi_device::MidiInputSession,
     navigation::NavigationRuntime,
-    panel::{Gesture, Panel, PickupDirection},
+    panel::{Gesture, Panel, PickupDirection, control_meter},
     performance_ui::{ColorMode, Frame, LOSPEC500},
     screen_panel::{ScreenPanel, WidgetView},
 };
@@ -75,7 +77,7 @@ fn print_semantic_line(
     let classify = |index: usize, character: char| match style {
         SemanticLine::Controls => match character {
             '┌' | '┐' | '└' | '┘' | '├' | '┤' | '─' | '│' => (30, false),
-            '█' => (28, true),
+            '█' | '━' => (28, true),
             '░' => (25, false),
             '>' => (8, true),
             '◆' => (20, true),
@@ -143,6 +145,8 @@ fn control_focus_lines(
     apc: Option<&crate::model::ApcMapping>,
     terminal_width: usize,
     title: &str,
+    faders: &FaderPositions,
+    group: Option<&crate::panel::ControlGroup>,
 ) -> Vec<String> {
     let mut inner = terminal_width.saturating_sub(4).clamp(36, 98);
     let columns = usize::from(inner >= 72) + 1;
@@ -158,19 +162,27 @@ fn control_focus_lines(
     ));
     lines.push(format!("├{}┤", "─".repeat(inner)));
     let selected = panel.selected();
-    for start in (0..panel.rows().len()).step_by(columns) {
+    let indices = group.map_or_else(
+        || (0..panel.rows().len()).collect(),
+        |group| group.indices.clone(),
+    );
+    if let Some(group) = group {
+        lines.push(format!(
+            "│{}│",
+            fit_cell(format!(" {}  ·  Ctrl ←/→ groups", group.label), inner)
+        ));
+    }
+    for chunk in indices.chunks(columns) {
         let mut cells = Vec::with_capacity(columns);
         for offset in 0..columns {
-            let index = start + offset;
-            let Some(row) = panel.rows().get(index) else {
+            let Some(&index) = chunk.get(offset) else {
                 cells.push(" ".repeat(cell_width));
                 continue;
             };
-            let (min, max) = row.range();
-            let normalized = ((row.value() - min) / (max - min)).clamp(0.0, 1.0);
+            let row = &panel.rows()[index];
             let label_width = if columns == 2 { 14 } else { 20 };
             let bar_width = cell_width.saturating_sub(label_width + 13).max(4);
-            let filled = (normalized * bar_width as f64).round() as usize;
+
             let pickup = match row.hardware_pickup() {
                 -1 => "↑",
                 0 => "◆",
@@ -204,9 +216,8 @@ fn control_focus_lines(
             let marker = if selected == Some(index) { ">" } else { " " };
             cells.push(fit_cell(
                 format!(
-                    "{marker}{label}[{}{}] {:>7.3} {pickup}",
-                    "█".repeat(filled),
-                    "░".repeat(bar_width - filled),
+                    "{marker}{label}[{}] {:>7.3} {pickup}",
+                    control_meter(row, bar_width, faders.get(row.id()).copied()),
                     row.value()
                 ),
                 cell_width,
@@ -347,7 +358,7 @@ impl Terminal {
     fn enter() -> Result<Self, String> {
         PREVIOUS_FRAME.with(|previous| previous.borrow_mut().clear());
         terminal::enable_raw_mode().map_err(|error| error.to_string())?;
-        if let Err(error) = execute!(stdout(), EnterAlternateScreen, Hide) {
+        if let Err(error) = execute!(stdout(), EnterAlternateScreen, DisableLineWrap, Hide) {
             let _ = terminal::disable_raw_mode();
             return Err(error.to_string());
         }
@@ -361,8 +372,20 @@ fn frame_lines(body: &[u8]) -> Vec<Vec<u8>> {
         .collect()
 }
 
-fn present_frame(body: Vec<u8>) -> Result<(), String> {
-    let lines = frame_lines(&body);
+fn present_frame(
+    body: Vec<u8>,
+    header_lines: usize,
+    height: usize,
+    scroll: &mut usize,
+) -> Result<(), String> {
+    let mut lines = frame_lines(&body);
+    if lines.last().is_some_and(Vec::is_empty) {
+        lines.pop();
+    }
+    *scroll = (*scroll).min(lines.len().saturating_sub(height.max(header_lines)));
+    let end_of_header = header_lines.min(lines.len());
+    lines.drain(end_of_header..end_of_header + *scroll);
+    lines.truncate(height);
     let (changed, clear_from) = PREVIOUS_FRAME.with(|previous| {
         let mut previous = previous.borrow_mut();
         let changed = lines
@@ -382,9 +405,14 @@ fn present_frame(body: Vec<u8>) -> Result<(), String> {
     let mut out = BufWriter::with_capacity(body.len().min(16 * 1024) + 256, stdout.lock());
     queue!(out, BeginSynchronizedUpdate).map_err(|error| error.to_string())?;
     for (row, line) in changed {
-        queue!(out, MoveTo(0, row as u16)).map_err(|error| error.to_string())?;
+        queue!(
+            out,
+            MoveTo(0, row as u16),
+            Clear(ClearType::CurrentLine),
+            SetAttribute(Attribute::Reset)
+        )
+        .map_err(|error| error.to_string())?;
         out.write_all(&line).map_err(|error| error.to_string())?;
-        queue!(out, Clear(ClearType::UntilNewLine)).map_err(|error| error.to_string())?;
     }
     if let Some(row) = clear_from {
         queue!(out, MoveTo(0, row as u16), Clear(ClearType::FromCursorDown))
@@ -782,7 +810,7 @@ fn dispatch_performance_binding(
 
 impl Drop for Terminal {
     fn drop(&mut self) {
-        let _ = execute!(stdout(), Show, LeaveAlternateScreen);
+        let _ = execute!(stdout(), Show, EnableLineWrap, LeaveAlternateScreen);
         let _ = terminal::disable_raw_mode();
     }
 }
@@ -794,21 +822,176 @@ fn draw_control_widget(
     label: &str,
     row: &crate::panel::ControlRow,
     selected: bool,
+    physical: Option<f64>,
 ) -> Result<(), String> {
     let (min, max) = row.range();
-    let width = 20usize;
-    let filled = (row.normalized().clamp(0.0, 1.0) * width as f64).round() as usize;
-    print_palette(out, mode, if selected { 8 } else { 33 }, selected,
-        format!("{} {:<22} ", if selected { "▶" } else { " " }, label.chars().take(22).collect::<String>()))?;
-    print_palette(out, mode, 20, true, "━".repeat(filled))?;
-    print_palette(out, mode, 31, false, "─".repeat(width - filled))?;
-    let value = if min == 0.0 && max == 1.0 {
-        format!("{:3.0}%", row.value() * 100.0)
-    } else {
-        format!("{:.2}", row.value())
+    let value = match row.target().name.as_str() {
+        "bypass" | "mute" | "enabled" if min == 0.0 && max == 1.0 => {
+            if row.value() >= 0.5 {
+                "On".into()
+            } else {
+                "Off".into()
+            }
+        }
+        name if name.contains("preset") => format!("{:.0}", row.value()),
+        _ if min == 0.0 && max == 1.0 => format!("{:.0}%", row.value() * 100.0),
+        _ => format!("{:.2}", row.value()),
     };
+    print_palette(
+        out,
+        mode,
+        if selected { 8 } else { 33 },
+        selected,
+        format!(
+            "{} {}  ",
+            if selected { "▶" } else { " " },
+            fit_cell(label.into(), 22)
+        ),
+    )?;
+    if physical.is_some()
+        || !matches!(value.as_str(), "On" | "Off") && !row.target().name.contains("preset")
+    {
+        for glyph in control_meter(row, 20, physical).chars() {
+            let color = match glyph {
+                '━' => 20,
+                '│' => 32,
+                _ => 31,
+            };
+            print_palette(out, mode, color, false, glyph)?;
+        }
+    }
     print_palette(out, mode, 32, false, format!("  {value}"))?;
     queue!(out, Print("\r\n")).map_err(|error| error.to_string())
+}
+
+type FaderPositions<'a> = BTreeMap<&'a str, f64>;
+
+fn fader_positions<'a>(
+    output: &'a DeviceOutput,
+    apc: Option<&crate::apc::ApcSession>,
+) -> FaderPositions<'a> {
+    let Some(apc) = apc else {
+        return BTreeMap::new();
+    };
+    let (channels, master) = if let Some(board) = output.apc_value_board() {
+        let alternate = board.bank.as_ref().is_some_and(|id| {
+            output
+                .controls()
+                .iter()
+                .any(|(handle, _)| handle.id() == id && handle.effective_value() >= 0.5)
+        });
+        let channels = board
+            .alternate
+            .as_ref()
+            .filter(|_| alternate)
+            .map_or(&board.values, |(values, _)| values);
+        (channels, board.master.as_deref())
+    } else if let Some(mapping) = output.performance().and_then(|p| p.apc.as_ref()) {
+        let bank = mapping
+            .fader_bank
+            .load(std::sync::atomic::Ordering::Acquire);
+        (
+            &mapping.fader_banks[bank],
+            Some(mapping.master_control.as_str()),
+        )
+    } else {
+        return BTreeMap::new();
+    };
+    channels
+        .iter()
+        .map(String::as_str)
+        .map(Some)
+        .chain([master])
+        .enumerate()
+        .filter_map(|(index, id)| Some((id?, apc.fader_position(index)?)))
+        .collect()
+}
+
+fn instruction_panel(
+    out: &mut impl Write,
+    mode: ColorMode,
+    output: &DeviceOutput,
+    screens: Option<&ScreenPanel>,
+    keyboard: bool,
+    default_deck: bool,
+) -> Result<(), String> {
+    let mut lines = vec![
+        "F12 or Esc   Return to performance".to_owned(),
+        "F11          Open grouped parameters".into(),
+        "PgUp / PgDn  Scroll   •   Q  Quit".into(),
+        "Ctrl ←/→     Select parameter group".into(),
+        "←/→          Adjust selected control   •   Home/End  Set bounds".into(),
+    ];
+    if let Some(screen) = screens.map(ScreenPanel::current) {
+        lines.extend(screen.instructions.iter().cloned());
+        if output.navigation().is_none() {
+            lines.push("Tab / Shift+Tab   Change screen   •   Enter  Activate".into());
+        }
+        if screen
+            .widgets
+            .iter()
+            .any(|widget| matches!(widget, WidgetView::ValueSequencer { .. }))
+        {
+            lines.push("Value sequence   ←/→ choose step   ↑/↓ edit   1–8 toggle".into());
+        }
+        if screen
+            .widgets
+            .iter()
+            .any(|widget| matches!(widget, WidgetView::DrumGrid { .. }))
+        {
+            lines.push("Drum grid   Arrows select   Space toggles   +/- change velocity".into());
+        }
+    }
+    if let Some(navigation) = output.navigation() {
+        lines.extend(
+            navigation
+                .bindings
+                .iter()
+                .map(|binding| format!("{}   {}", binding.key, binding.event)),
+        );
+    }
+    if let Some(performance) = output.performance() {
+        if screens.is_none_or(ScreenPanel::has_pattern_grid) {
+            lines.push("Sequencer   1–8 toggle steps   ↑/↓ select track   Space play/stop".into());
+            lines.extend(
+                performance
+                    .key_bindings
+                    .iter()
+                    .map(|binding| format!("{}   {}", binding.key, binding.command)),
+            );
+        }
+        if performance
+            .apc
+            .as_ref()
+            .is_some_and(|mapping| mapping.fader_banks.len() > 1)
+        {
+            lines.push("Ctrl ↑/↓   Change APC fader bank".into());
+        }
+    }
+    if keyboard {
+        lines.push("Notes   Z S X D C V G B H N J M play C4–B4   Space releases".into());
+    }
+    if default_deck {
+        lines.push("Stream Deck XL   Select a control, then use −/+ to adjust it".into());
+        lines.push("PREV/NEXT changes the group when more than one is available".into());
+    }
+    if output.apc_mini().is_some() {
+        lines.push("APC faders   │ marks the last physical position on a mapped control".into());
+    }
+    print_palette(out, mode, 36, true, "  Instructions\r\n\r\n")?;
+    for line in lines {
+        print_palette(out, mode, 33, false, format!("  {line}\r\n"))?;
+    }
+    Ok(())
+}
+
+struct ViewState {
+    address: Option<SocketAddr>,
+    help: bool,
+    parameters: bool,
+    scroll: usize,
+    group: usize,
+    default_deck: bool,
 }
 
 fn draw(
@@ -818,10 +1001,84 @@ fn draw(
     midi_session: Option<&MidiInputSession>,
     keyboard: Option<&TuiKeyboard>,
     step_grid: Option<(usize, usize)>,
+    view: &mut ViewState,
+    stream_decks: &[crate::stream_deck::StreamDeckSession],
+    apc: Option<&crate::apc::ApcSession>,
+    groups: &[crate::panel::ControlGroup],
 ) -> Result<(), String> {
     let mut out = Vec::with_capacity(16 * 1024);
     let mode = ColorMode::detect();
-    if let Some(screens) = screens
+    let (width, height) = terminal::size().unwrap_or((80, 24));
+    let (width, height) = if width == 0 || height == 0 {
+        (80, 24)
+    } else {
+        (width, height)
+    };
+    let faders = fader_positions(output, apc);
+    let launcher = std::env::var("MELDRITCH_LAUNCHER_APP").unwrap_or_else(|_| "Meldritch".into());
+    print_palette(
+        &mut out,
+        mode,
+        28,
+        true,
+        format!(" {}", launcher.replace(['-', '_'], " ")),
+    )?;
+    print_palette(
+        &mut out,
+        mode,
+        37,
+        false,
+        "   F11 Controls  ·  F12 Help  ·  Q Quit\r\n",
+    )?;
+    let browser = view.address.map_or_else(
+        || "Browser off".into(),
+        |address| format!("Browser http://{address}/"),
+    );
+    print_palette(&mut out, mode, 36, true, format!(" {browser}\r\n"))?;
+    let midi = midi_session.map_or("off", |session| session.port_name.as_str());
+    let deck = stream_decks
+        .first()
+        .map_or("unmapped", |session| session.status());
+    print_palette(
+        &mut out,
+        mode,
+        32,
+        false,
+        format!(" MIDI {midi}  ·  Deck XL {deck}\r\n"),
+    )?;
+    if view.help {
+        instruction_panel(
+            &mut out,
+            mode,
+            output,
+            screens,
+            keyboard.is_some(),
+            view.default_deck,
+        )?;
+        return present_frame(out, 3, usize::from(height), &mut view.scroll);
+    }
+    if let Some(mapping) = output
+        .performance()
+        .and_then(|performance| performance.apc.as_ref())
+        && mapping.fader_banks.len() > 1
+    {
+        let bank = mapping
+            .fader_bank
+            .load(std::sync::atomic::Ordering::Acquire);
+        print_palette(
+            &mut out,
+            mode,
+            32,
+            false,
+            format!(
+                " APC faders {}/{}  ·  Ctrl ↑/↓ banks\r\n",
+                bank + 1,
+                mapping.fader_banks.len()
+            ),
+        )?;
+    }
+    if !view.parameters
+        && let Some(screens) = screens
         && let Some(WidgetView::PerformanceSurface(surface)) = screens
             .current()
             .widgets
@@ -831,7 +1088,6 @@ fn draw(
         let performance = output
             .performance()
             .ok_or("performance surface requires a sequencer")?;
-        let (width, height) = terminal::size().unwrap_or((80, 24));
         let frame = crate::performance_ui::render(
             surface,
             &performance.sequencer,
@@ -839,86 +1095,86 @@ fn draw(
             Instant::now(),
             width,
             height,
+            &faders,
         );
         draw_frame(&mut out, &frame, mode)?;
-        return present_frame(out);
+        return present_frame(out, 3, usize::from(height), &mut view.scroll);
     }
-    print_palette(&mut out, mode, 28, true, "MELDRITCH 2")?;
-    print_palette(&mut out, mode, 31, false, "  ◆  ")?;
-    print_palette(&mut out, mode, 40, true, &output.device_name)?;
-    print_palette(&mut out, mode, 31, false, "  │  MIDI ")?;
-    print_palette(
-        &mut out,
-        mode,
-        if midi_session.is_some() { 20 } else { 4 },
-        true,
-        midi_session.map_or("OFFLINE", |session| session.port_name.as_str()),
-    )?;
-    print_palette(&mut out, mode, 31, false, "  │  ")?;
-    print_palette(&mut out, mode, 37, true, "Q QUIT")?;
-    queue!(out, Print("\r\n")).map_err(|error| error.to_string())?;
-    print_palette(
-        &mut out,
-        mode,
-        32,
-        false,
-        "↑/↓ select  ←/→ adjust  Home/End bounds",
-    )?;
-    if screens.is_some() {
+    let group = groups.get(view.group);
+    let draw_group = |out: &mut Vec<u8>| -> Result<(), String> {
+        let Some(group) = group else { return Ok(()) };
         print_palette(
-            &mut out,
+            out,
             mode,
-            31,
-            false,
-            "  │  Lua navigation  Enter activate",
+            36,
+            true,
+            format!(
+                "  {}  {}/{}  ·  Ctrl ←/→ groups\r\n",
+                group.label,
+                view.group + 1,
+                groups.len()
+            ),
         )?;
+        for &index in &group.indices {
+            let row = &panel.rows()[index];
+            draw_control_widget(
+                out,
+                mode,
+                row.label(),
+                row,
+                panel.selected() == Some(index),
+                faders.get(row.id()).copied(),
+            )?;
+        }
+        Ok(())
+    };
+    if view.parameters {
+        draw_group(&mut out)?;
+        if let Some(mapping) = output
+            .performance()
+            .and_then(|performance| performance.apc.as_ref())
+        {
+            let bank = mapping
+                .fader_bank
+                .load(std::sync::atomic::Ordering::Acquire);
+            print_palette(&mut out, mode, 36, true, "  Active APC assignments\r\n")?;
+            let controls = output.controls();
+            let channels = &mapping.fader_banks[bank];
+            for (index, id) in channels
+                .iter()
+                .chain([&mapping.master_control])
+                .enumerate()
+                .filter(|(_, id)| !id.is_empty())
+            {
+                if let Some((handle, initial)) =
+                    controls.iter().find(|(handle, _)| handle.id() == id)
+                {
+                    let row = crate::panel::ControlRow::new(handle.clone(), *initial);
+                    draw_control_widget(
+                        &mut out,
+                        mode,
+                        &format!("{} {}", index + 1, row.label()),
+                        &row,
+                        false,
+                        faders.get(row.id()).copied(),
+                    )?;
+                }
+            }
+        }
+
+        return present_frame(out, 3, usize::from(height), &mut view.scroll);
     }
-    queue!(out, Print("\r\n\r\n")).map_err(|error| error.to_string())?;
     if screens.is_none()
         && let Some((page, selected_track)) = step_grid
     {
-        let performance = output.performance().expect("step grid performance");
-        let sequence = &performance.sequencer;
-        let names = sequence.track_names();
-        let pattern = sequence.pattern();
-        let first = page * 8;
-        queue!(out, Print(format!(
-            "{}                 {:.0} BPM    {}\r\nPage {} ({:02}-{:02})                   Step {:02}\r\n\r\n          ",
-            sequence.name, sequence.bpm(), if sequence.playing() { "PLAYING" } else { "STOPPED" },
-            if page == 0 { "A" } else { "B" }, first + 1, first + 8, sequence.current_step() + 1,
-        ))).map_err(|error| error.to_string())?;
-        for step in first..first + 8 {
-            queue!(out, Print(format!("{:02} ", step + 1))).map_err(|e| e.to_string())?;
-        }
-        queue!(out, Print("\r\n")).map_err(|e| e.to_string())?;
-        for (track, name) in names.iter().enumerate() {
-            queue!(
-                out,
-                Print(format!(
-                    "{}{:8} ",
-                    if track == selected_track { ">" } else { " " },
-                    name
-                ))
-            )
-            .map_err(|e| e.to_string())?;
-            for step in first..first + 8 {
-                let glyph = if sequence.current_step() == step && sequence.playing() {
-                    if pattern.velocities[track][step] > 0.0 {
-                        "◆"
-                    } else {
-                        "◇"
-                    }
-                } else if pattern.velocities[track][step] > 0.0 {
-                    "●"
-                } else {
-                    "·"
-                };
-                queue!(out, Print(format!(" {glyph} "))).map_err(|e| e.to_string())?;
-            }
-            queue!(out, Print("\r\n")).map_err(|e| e.to_string())?;
-        }
-        queue!(out, Print("\r\n1-8: toggle  Up/Down: track  Tab: page  Space: play/stop  +/-: BPM  r: restart  Shift-C: clear track\r\n"))
-            .map_err(|e| e.to_string())?;
+        draw_pattern_grid(&mut out, output, page, selected_track, mode)?;
+        print_palette(
+            &mut out,
+            mode,
+            32,
+            false,
+            "  1–8 toggle  ·  ↑/↓ track  ·  Tab bank  ·  Space transport  ·  J/K select control\r\n",
+        )?;
     } else if let Some(keyboard) = keyboard {
         queue!(
             out,
@@ -951,9 +1207,14 @@ fn draw(
                     print_palette(&mut out, mode, 32, false, format!("  {text}"))?;
                     queue!(out, Print("\r\n")).map_err(|error| error.to_string())
                 }
-                WidgetView::Control { label, row } => {
-                    draw_control_widget(&mut out, mode, label, row, marker == ">")
-                }
+                WidgetView::Control { label, row } => draw_control_widget(
+                    &mut out,
+                    mode,
+                    label,
+                    row,
+                    marker == ">",
+                    faders.get(row.id()).copied(),
+                ),
                 WidgetView::Link { label, .. } => {
                     print_palette(&mut out, mode, 36, true, format!("{marker} {label}  →"))?;
                     queue!(out, Print("\r\n")).map_err(|error| error.to_string())
@@ -983,8 +1244,30 @@ fn draw(
                         queue!(out, Print("\r\n         ")).map_err(|e| e.to_string())?;
                         for (step, value) in values.iter().enumerate() {
                             let filled = (value.normalized() * 8.0).round() as usize >= level;
-                            print_palette(&mut out, mode, if enabled[step].value() < 0.5 { 31 } else if step == screen.value_step { 8 } else { 20 }, step == screen.value_step,
-                                if filled { " ███  " } else { "  ·   " })?;
+                            let marker = faders.get(value.id()).is_some_and(|position| {
+                                (position * 7.0).round() as usize + 1 == level
+                            });
+                            print_palette(
+                                &mut out,
+                                mode,
+                                if marker {
+                                    32
+                                } else if enabled[step].value() < 0.5 {
+                                    31
+                                } else if step == screen.value_step {
+                                    8
+                                } else {
+                                    20
+                                },
+                                step == screen.value_step,
+                                if marker {
+                                    "  ─   "
+                                } else if filled {
+                                    " ███  "
+                                } else {
+                                    "  ·   "
+                                },
+                            )?;
                         }
                     }
                     queue!(out, Print("\r\n  Enable: ")).map_err(|error| error.to_string())?;
@@ -1042,19 +1325,7 @@ fn draw(
                     }
                     queue!(out, Print("\r\n")).map_err(|e| e.to_string())
                 }
-                WidgetView::PerformanceControls => {
-                    print_palette(&mut out, mode, 36, true, "  LIVE CONTROLS")?;
-                    queue!(out, Print("\r\n")).map_err(|error| error.to_string())?;
-                    for (control_index, row) in panel.rows().iter().enumerate() {
-                        let selected = if panel.selected() == Some(control_index) {
-                            ">"
-                        } else {
-                            " "
-                        };
-                        draw_control_widget(&mut out, mode, row.label(), row, selected == ">")?;
-                    }
-                    Ok(())
-                }
+                WidgetView::PerformanceControls => draw_group(&mut out),
                 WidgetView::ControlFocus => {
                     if panel.selected().is_none() {
                         queue!(
@@ -1068,7 +1339,9 @@ fn draw(
                     let apc = output
                         .performance()
                         .and_then(|performance| performance.apc.as_ref());
-                    for line in control_focus_lines(panel, apc, width, &screen.title) {
+                    for line in
+                        control_focus_lines(panel, apc, width, &screen.title, &faders, group)
+                    {
                         print_semantic_line(&mut out, mode, &line, SemanticLine::Controls)?;
                         queue!(out, Print("\r\n")).map_err(|error| error.to_string())?;
                     }
@@ -1266,14 +1539,12 @@ fn draw(
                 }
             }?;
         }
-    } else if step_grid.is_none() {
+    } else {
         if panel.rows().is_empty() {
             queue!(out, Print("This instrument declares no controls.\r\n"))
                 .map_err(|error| error.to_string())?;
         }
-        for (index, row) in panel.rows().iter().enumerate() {
-            draw_control_widget(&mut out, mode, row.label(), row, panel.selected() == Some(index))?;
-        }
+        draw_group(&mut out)?;
     }
     let stream_errors = output.stream_errors();
     let timed_errors = output.timed_note_errors();
@@ -1304,7 +1575,7 @@ fn draw(
         midi_errors,
     )?;
     queue!(out, Print("\r\n")).map_err(|error| error.to_string())?;
-    present_frame(out)
+    present_frame(out, 3, usize::from(height), &mut view.scroll)
 }
 
 pub fn perform(
@@ -1313,11 +1584,15 @@ pub fn perform(
     mut keyboard: Option<TuiKeyboard>,
     mut events: Option<&mut crate::lua::EventOwner>,
 ) -> Result<(), String> {
-    if let Some(events) = &mut events {
+    let address = if let Some(events) = &mut events {
+        events.enable_launcher_server(output)?;
         events.set_audio_telemetry(output.audio_telemetry());
-        if let Some(address) = events.start_server(output.controls())? {
-            eprintln!("Meldritch performance server listening on http://{address}");
-        }
+        events.start_server(output.controls())?
+    } else {
+        None
+    };
+    if let Some(address) = address {
+        eprintln!("Meldritch performance server listening on http://{address}/");
     }
     let mut apc = match (
         output.apc_mini(),
@@ -1336,25 +1611,6 @@ pub fn perform(
         )),
         _ => None,
     };
-    let mut stream_decks = output
-        .control_surfaces()
-        .iter()
-        .cloned()
-        .map(|surface| {
-            crate::stream_deck::StreamDeckSession::start(
-                crate::stream_deck::SurfaceRuntime::new(
-                    surface,
-                    output.controls(),
-                    output.performance().cloned(),
-                )
-                .with_shared_focus(
-                    output.focus_controls(),
-                    output.focus_selection(),
-                    output.focus_pickup(),
-                ),
-            )
-        })
-        .collect::<Vec<_>>();
     let controls = output.controls();
     let tempo_control = controls
         .iter()
@@ -1383,15 +1639,41 @@ pub fn perform(
         output.focus_selection(),
         output.focus_pickup(),
     );
+    let groups = panel.groups();
+    let authored = output.control_surfaces();
+    let fallback = if authored.is_empty() {
+        crate::stream_deck::default_surface(&panel, output.performance().is_some())
+    } else {
+        None
+    };
+    let mut stream_decks = authored
+        .iter()
+        .cloned()
+        .chain(fallback.iter().cloned())
+        .map(|surface| {
+            crate::stream_deck::StreamDeckSession::start(
+                crate::stream_deck::SurfaceRuntime::new(
+                    surface,
+                    output.controls(),
+                    output.performance().cloned(),
+                )
+                .with_shared_focus(
+                    output.focus_controls(),
+                    output.focus_selection(),
+                    output.focus_pickup(),
+                ),
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut view = ViewState {
+        address,
+        help: false,
+        parameters: false,
+        scroll: 0,
+        group: 0,
+        default_deck: fallback.is_some(),
+    };
     let _terminal = Terminal::enter()?;
-    draw(
-        &panel,
-        screens.as_ref(),
-        output,
-        midi_session,
-        keyboard.as_ref(),
-        output.performance().map(|_| (0, 0)),
-    )?;
     let mut grid_page = 0usize;
     let mut grid_track = 0usize;
     let mut callback_errors = Vec::new();
@@ -1412,21 +1694,60 @@ pub fn perform(
             }
             callback_failure_count = events.failure_count();
         }
+        if let Some(selected) = panel.selected()
+            && let Some(group) = groups
+                .iter()
+                .position(|group| group.indices.contains(&selected))
+        {
+            view.group = group;
+        }
+        draw(
+            &panel,
+            screens.as_ref(),
+            output,
+            midi_session,
+            keyboard.as_ref(),
+            output.performance().map(|_| (grid_page, grid_track)),
+            &mut view,
+            &stream_decks,
+            apc.as_ref(),
+            &groups,
+        )?;
         if !event::poll(Duration::from_millis(100)).map_err(|error| error.to_string())? {
-            draw(
-                &panel,
-                screens.as_ref(),
-                output,
-                midi_session,
-                keyboard.as_ref(),
-                output.performance().map(|_| (grid_page, grid_track)),
-            )?;
             continue;
         }
-        let Event::Key(key) = event::read().map_err(|error| error.to_string())? else {
-            continue;
+        let key = match event::read().map_err(|error| error.to_string())? {
+            Event::Key(key) => key,
+            Event::Resize(_, _) => {
+                PREVIOUS_FRAME.with(|previous| previous.borrow_mut().clear());
+                execute!(stdout(), Clear(ClearType::All)).map_err(|error| error.to_string())?;
+                continue;
+            }
+            _ => continue,
         };
         if key.kind != KeyEventKind::Press {
+            continue;
+        }
+        if key.code == KeyCode::F(11) {
+            view.parameters = !view.parameters;
+            view.help = false;
+            view.scroll = 0;
+            continue;
+        }
+        if key.code == KeyCode::F(12) || (view.help && key.code == KeyCode::Esc) {
+            view.help = !view.help;
+            view.scroll = 0;
+            continue;
+        }
+        if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
+            let page = usize::from(terminal::size().map_or(24, |(_, height)| height))
+                .saturating_sub(4)
+                .max(1);
+            view.scroll = if key.code == KeyCode::PageUp {
+                view.scroll.saturating_sub(page)
+            } else {
+                view.scroll.saturating_add(page)
+            };
             continue;
         }
         if matches!(key.code, KeyCode::Char('q') | KeyCode::Esc)
@@ -1434,39 +1755,96 @@ pub fn perform(
         {
             break;
         }
+        if view.help {
+            continue;
+        }
+        if key.modifiers == KeyModifiers::CONTROL {
+            match key.code {
+                KeyCode::Left | KeyCode::Right if !groups.is_empty() => {
+                    view.group = (view.group
+                        + if key.code == KeyCode::Right {
+                            1
+                        } else {
+                            groups.len() - 1
+                        })
+                        % groups.len();
+                    panel.select_id(panel.rows()[groups[view.group].indices[0]].id())?;
+                    if view.parameters {
+                        view.scroll = 0;
+                    }
+                    continue;
+                }
+                KeyCode::Up | KeyCode::Down => {
+                    if let Some(mapping) = output.performance().and_then(|p| p.apc.as_ref()) {
+                        let count = mapping.fader_banks.len();
+                        let bank = mapping
+                            .fader_bank
+                            .load(std::sync::atomic::Ordering::Acquire);
+                        let next = (bank
+                            + if key.code == KeyCode::Down {
+                                1
+                            } else {
+                                count - 1
+                            })
+                            % count;
+                        mapping
+                            .fader_bank
+                            .store(next, std::sync::atomic::Ordering::Release);
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if view.parameters {
+            let gesture = match key.code {
+                KeyCode::Up => Some(Gesture::Previous),
+                KeyCode::Down => Some(Gesture::Next),
+                KeyCode::Left => Some(Gesture::Decrease),
+                KeyCode::Right => Some(Gesture::Increase),
+                KeyCode::Home => Some(Gesture::Minimum),
+                KeyCode::End => Some(Gesture::Maximum),
+                _ => None,
+            };
+            if let Some(gesture) = gesture {
+                if matches!(gesture, Gesture::Previous | Gesture::Next)
+                    && let Some(group) = groups.get(view.group)
+                    && let Some(index) = group
+                        .indices
+                        .iter()
+                        .position(|&index| Some(index) == panel.selected())
+                {
+                    let next = if gesture == Gesture::Previous {
+                        index.saturating_sub(1)
+                    } else {
+                        (index + 1).min(group.indices.len() - 1)
+                    };
+                    panel.select_id(panel.rows()[group.indices[next]].id())?;
+                } else {
+                    panel.apply(gesture)?;
+                }
+            }
+            continue;
+        }
         if let (Some(navigation), Some(key_name), Some(screens)) =
             (&navigation, navigation_key(key.code), &mut screens)
             && let Some(screen) = navigation.dispatch(&key_name)?
         {
             let previous = screens.current_id().to_owned();
             screens.activate_screen(&screen)?;
+            view.scroll = 0;
             if previous != screens.current_id()
                 && let Some(events) = &mut events
             {
+                view.scroll = 0;
                 events.unmount_screen(&previous);
                 events.mount_screen(screens.current_id())?;
             }
-            draw(
-                &panel,
-                Some(screens),
-                output,
-                midi_session,
-                keyboard.as_ref(),
-                output.performance().map(|_| (grid_page, grid_track)),
-            )?;
             continue;
         }
         if let Some(screens) = &mut screens
             && (screens.drum_grid_key(key.code)? || screens.value_sequence_key(key.code)?)
         {
-            draw(
-                &panel,
-                Some(screens),
-                output,
-                midi_session,
-                keyboard.as_ref(),
-                None,
-            )?;
             continue;
         }
         let grid_active = screens.as_ref().map_or(
@@ -1480,14 +1858,6 @@ pub fn perform(
         {
             grid_page = performance.sequencer.step_bank();
             grid_track = performance.sequencer.selected_track();
-            draw(
-                &panel,
-                screens.as_ref(),
-                output,
-                midi_session,
-                keyboard.as_ref(),
-                Some((grid_page, grid_track)),
-            )?;
             continue;
         }
         if grid_active && let Some(performance) = output.performance() {
@@ -1516,16 +1886,22 @@ pub fn perform(
                     let column = number as usize - '1' as usize;
                     sequence.toggle(grid_track, grid_page * 8 + column)?;
                 }
+                _ if screens
+                    .as_ref()
+                    .is_none_or(ScreenPanel::has_performance_controls) =>
+                {
+                    match key.code {
+                        KeyCode::Left | KeyCode::Char('h') => panel.apply(Gesture::Decrease)?,
+                        KeyCode::Right | KeyCode::Char('l') => panel.apply(Gesture::Increase)?,
+                        KeyCode::Home => panel.apply(Gesture::Minimum)?,
+                        KeyCode::End => panel.apply(Gesture::Maximum)?,
+                        KeyCode::Char('j') => panel.apply(Gesture::Next)?,
+                        KeyCode::Char('k') => panel.apply(Gesture::Previous)?,
+                        _ => {}
+                    }
+                }
                 _ => {}
             }
-            draw(
-                &panel,
-                screens.as_ref(),
-                output,
-                midi_session,
-                keyboard.as_ref(),
-                Some((grid_page, grid_track)),
-            )?;
             continue;
         }
         if key.modifiers.difference(KeyModifiers::SHIFT).is_empty()
@@ -1534,26 +1910,10 @@ pub fn perform(
             let midi_us = keyboard.elapsed_us();
             match keyboard.handle_key_at(key.code, midi_us) {
                 Ok(true) => {
-                    draw(
-                        &panel,
-                        screens.as_ref(),
-                        output,
-                        midi_session,
-                        Some(keyboard),
-                        None,
-                    )?;
                     continue;
                 }
                 Err(error) => {
                     keyboard.last_error = Some(format!("{error:?}"));
-                    draw(
-                        &panel,
-                        screens.as_ref(),
-                        output,
-                        midi_session,
-                        Some(keyboard),
-                        None,
-                    )?;
                     continue;
                 }
                 Ok(false) => {}
@@ -1570,20 +1930,13 @@ pub fn perform(
             if previous != screens.current_id()
                 && let Some(events) = &mut events
             {
+                view.scroll = 0;
                 events.unmount_screen(&previous);
                 events.mount_screen(screens.current_id())?;
             }
             if (navigation.is_none() && matches!(key.code, KeyCode::Tab | KeyCode::BackTab))
                 || key.code == KeyCode::Enter
             {
-                draw(
-                    &panel,
-                    Some(screens),
-                    output,
-                    midi_session,
-                    keyboard.as_ref(),
-                    None,
-                )?;
                 continue;
             }
         }
@@ -1607,14 +1960,6 @@ pub fn perform(
             } else {
                 panel.apply(gesture)?;
             }
-            draw(
-                &panel,
-                screens.as_ref(),
-                output,
-                midi_session,
-                keyboard.as_ref(),
-                None,
-            )?;
         }
     }
     // Signal all attached surfaces before joining either worker so the two
@@ -1769,7 +2114,8 @@ mod tests {
             .collect();
         let panel = crate::panel::Panel::new(controls);
         for width in [80, 100, 120] {
-            let lines = control_focus_lines(&panel, None, width, "Instrument");
+            let lines =
+                control_focus_lines(&panel, None, width, "Instrument", &Default::default(), None);
             let expected = lines[0].chars().count();
             assert!(lines.iter().all(|line| line.chars().count() == expected));
             assert!(
@@ -1778,7 +2124,15 @@ mod tests {
                     .all(|line| line.ends_with(['┐', '│', '┤', '┘']))
             );
         }
-        let title = control_focus_lines(&panel, None, 100, "Ghosts in the Machinery").join("\n");
+        let title = control_focus_lines(
+            &panel,
+            None,
+            100,
+            "Ghosts in the Machinery",
+            &Default::default(),
+            None,
+        )
+        .join("\n");
         assert!(title.contains("GHOSTS IN THE MACHINERY CONTROLS"));
         assert!(!title.contains("DELAY LAB"));
     }
@@ -1802,7 +2156,15 @@ mod tests {
         let apc = graph.performance.as_ref().unwrap().apc.as_ref().unwrap();
         apc.fader_bank
             .store(1, std::sync::atomic::Ordering::Release);
-        let text = control_focus_lines(&panel, Some(apc), 120, "Delay Lab").join("\n");
+        let text = control_focus_lines(
+            &panel,
+            Some(apc),
+            120,
+            "Delay Lab",
+            &Default::default(),
+            None,
+        )
+        .join("\n");
         assert!(text.contains("1 Left echo"));
         assert!(text.contains("8 Delay mix"));
         assert!(text.contains("9 Master"));

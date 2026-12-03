@@ -247,6 +247,7 @@ pub struct Screen {
     pub id: String,
     pub title: String,
     pub widgets: Vec<Widget>,
+    pub instructions: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
