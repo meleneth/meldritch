@@ -1,4 +1,7 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU8, Ordering},
+};
 
 use crate::{
     compiler::{Machine, compile_at_rate},
@@ -14,6 +17,7 @@ struct Handoff {
 /// The processor owns its mutable machine. Control shares only a short handoff.
 pub struct LiveRuntime {
     current: Machine,
+    pub(crate) master: Arc<AtomicU8>,
     handoff: Arc<Mutex<Handoff>>,
 }
 
@@ -32,6 +36,7 @@ impl LiveRuntime {
         (
             Self {
                 current: initial,
+                master: Arc::new(AtomicU8::new(127)),
                 handoff: Arc::clone(&handoff),
             },
             LiveControl {
@@ -70,6 +75,10 @@ impl LiveRuntime {
 
     pub(crate) fn process_stereo_prepared(&mut self, left: &mut [f64], right: &mut [f64]) {
         self.current.process_stereo_prepared(left, right);
+    }
+
+    pub(crate) fn output_gain(&self) -> f64 {
+        f64::from(self.master.load(Ordering::Relaxed)) / 127.0
     }
 
     pub fn current(&self) -> &Machine {

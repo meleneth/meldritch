@@ -152,15 +152,58 @@ impl Panel {
         }
     }
 
-    pub(crate) fn groups(&self) -> Vec<ControlGroup> {
+    pub(crate) fn groups(
+        &self,
+        screens: &[crate::model::Screen],
+        performance: Option<&crate::model::Performance>,
+        page_size: usize,
+    ) -> Vec<ControlGroup> {
         let mut modules = Vec::<ControlGroup>::new();
+        let mut assigned = std::collections::BTreeSet::new();
+        for widget in screens.iter().flat_map(|screen| &screen.widgets) {
+            let crate::model::Widget::PerformanceSurface(surface) = widget else {
+                continue;
+            };
+            for track in &surface.tracks {
+                let indices = std::iter::once(&track.volume_control)
+                    .chain(&track.control_ids)
+                    .filter_map(|id| self.rows.iter().position(|row| row.id() == id))
+                    .filter(|index| assigned.insert(*index))
+                    .collect::<Vec<_>>();
+                if !indices.is_empty() {
+                    modules.push(ControlGroup {
+                        label: track.label.clone(),
+                        indices,
+                    });
+                }
+            }
+        }
+        let track_names = performance
+            .map(|p| p.sequencer.track_names())
+            .unwrap_or_default();
         for (index, row) in self.rows.iter().enumerate() {
+            if assigned.contains(&index) {
+                continue;
+            }
+            let label = row.label().to_lowercase();
+            let track = track_names
+                .iter()
+                .filter(|name| {
+                    label
+                        .strip_prefix(&name.to_lowercase())
+                        .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with(' '))
+                })
+                .max_by_key(|name| name.len());
             let module = &row.target().module;
-            if let Some(group) = modules.iter_mut().find(|group| group.label == *module) {
+            let owner = module
+                .split_once('/')
+                .map_or(module.as_str(), |(owner, _)| owner);
+            let module = track.map_or(owner, String::as_str);
+            if let Some(group) = modules.iter_mut().find(|group| group.label.eq_ignore_ascii_case(module)) {
                 group.indices.push(index);
             } else {
                 modules.push(ControlGroup {
-                    label: module.clone(),
+                    label: module.to_owned(),
                     indices: vec![index],
                 });
             }
@@ -168,10 +211,10 @@ impl Panel {
         modules
             .into_iter()
             .flat_map(|module| {
-                let count = module.indices.len().div_ceil(12);
+                let count = module.indices.len().div_ceil(page_size);
                 module
                     .indices
-                    .chunks(12)
+                    .chunks(page_size)
                     .enumerate()
                     .map(|(part, indices)| ControlGroup {
                         label: if count > 1 {

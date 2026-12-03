@@ -3176,6 +3176,7 @@ impl EventOwner {
                 &name.to_string_lossy(),
                 output.controls(),
                 output.performance(),
+                output.screens(),
             )?);
         }
         Ok(())

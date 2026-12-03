@@ -3,6 +3,7 @@ use std::{
     collections::BTreeMap,
     io::{BufWriter, Write, stdout},
     net::SocketAddr,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -1603,11 +1604,13 @@ pub fn perform(
             name.to_owned(),
             board.clone(),
             output.controls(),
+            Arc::clone(&output.master),
         )),
-        (Some(name), Some(performance), None) => Some(crate::apc::ApcSession::start(
+        (Some(name), performance, None) => Some(crate::apc::ApcSession::start(
             name.to_owned(),
-            performance.clone(),
+            performance.cloned(),
             output.controls(),
+            Arc::clone(&output.master),
         )),
         _ => None,
     };
@@ -1639,10 +1642,10 @@ pub fn perform(
         output.focus_selection(),
         output.focus_pickup(),
     );
-    let groups = panel.groups();
+    let groups = panel.groups(output.screens(), output.performance(), 12);
     let authored = output.control_surfaces();
     let fallback = if authored.is_empty() {
-        crate::stream_deck::default_surface(&panel, output.performance().is_some())
+        crate::stream_deck::default_surface(&panel, &groups, output.performance().is_some())
     } else {
         None
     };

@@ -30,12 +30,15 @@ use crate::{
     },
 };
 
-pub(crate) fn default_surface(panel: &Panel, transport: bool) -> Option<ControlSurface> {
+pub(crate) fn default_surface(
+    panel: &Panel,
+    groups: &[crate::panel::ControlGroup],
+    transport: bool,
+) -> Option<ControlSurface> {
     let rows = panel.rows();
     if rows.is_empty() && !transport {
         return None;
     }
-    let groups = panel.groups();
     let count = groups.len().max(1);
     let button = |index: u8, label: &str, action| SurfaceButton {
         id: index.to_string(),

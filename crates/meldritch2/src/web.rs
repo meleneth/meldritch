@@ -363,6 +363,7 @@ impl Application {
         name: &str,
         controls: Vec<(ControlHandle, f64)>,
         performance: Option<&crate::model::Performance>,
+        screens: &[crate::model::Screen],
     ) -> Result<Self, String> {
         let mut app = Self::new(ServerConfig {
             port: 0,
@@ -386,8 +387,22 @@ impl Application {
             .map(|(handle, _)| (handle.id(), handle))
             .collect::<BTreeMap<_, _>>();
         let panel = crate::panel::Panel::new(controls.clone());
-        for (index, group) in panel.groups().into_iter().enumerate() {
-            let id = format!("controls-{index:03}");
+        for (index, group) in panel
+            .groups(screens, performance, 12)
+            .into_iter()
+            .enumerate()
+        {
+            let id = performance
+                .and_then(|p| {
+                    p.sequencer
+                        .track_names()
+                        .iter()
+                        .position(|name| name.eq_ignore_ascii_case(&group.label))
+                })
+                .map_or_else(
+                    || format!("voice-{index:03}"),
+                    |track| format!("track-{track:02}"),
+                );
             let mut plane = ControlPlane {
                 id: id.clone(),
                 label: group.label,
@@ -455,7 +470,13 @@ impl Application {
                     Ok(())
                 })
                 .map_err(|error| error.to_string())?;
-            let id = "transport".to_owned();
+            let id = "00-transport".to_owned();
+            let patterns = PlaneControl::Patterns {
+                id: "patterns".into(),
+                label: "Patterns".into(),
+                sequencer: Arc::clone(&sequence),
+                default_boundary: "bar".into(),
+            };
             let controls = vec![
                 PlaneControl::Trigger {
                     id: "play-stop".into(),
@@ -463,12 +484,7 @@ impl Application {
                     callback,
                     serial: Rc::new(Cell::new(0)),
                 },
-                PlaneControl::Patterns {
-                    id: "patterns".into(),
-                    label: "Patterns".into(),
-                    sequencer: Arc::clone(&sequence),
-                    default_boundary: "bar".into(),
-                },
+                patterns.clone(),
             ];
             app.planes.borrow_mut().insert(
                 id.clone(),
@@ -506,17 +522,16 @@ impl Application {
                     }
                 };
                 let id = format!("track-{track:02}");
-                app.planes.borrow_mut().insert(
-                    id.clone(),
-                    ControlPlane {
-                        id,
-                        label: name,
-                        layout: None,
-                        roles: BTreeSet::from([role.clone()]),
-                        read_only_roles: BTreeSet::new(),
-                        controls: vec![widget],
-                    },
-                );
+                let mut planes = app.planes.borrow_mut();
+                let plane = planes.entry(id.clone()).or_insert_with(|| ControlPlane {
+                    id,
+                    label: name,
+                    layout: None,
+                    roles: BTreeSet::from([role.clone()]),
+                    read_only_roles: BTreeSet::new(),
+                    controls: Vec::new(),
+                });
+                plane.controls.splice(..0, [patterns.clone(), widget]);
             }
         }
         Ok(app)

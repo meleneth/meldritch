@@ -802,12 +802,19 @@ fn refresh_value_board(
     Ok(())
 }
 
-// Master is deliberately immediate, not subject to bank soft pickup.
-fn publish_value_board_master(master: Option<&ControlHandle>, value: u8) -> Result<(), String> {
-    if let Some(master) = master {
-        master.publish(f64::from(value) / 127.0)?;
+// An authored master with a zero endpoint can silence the mix itself.
+fn publish_master(
+    control: Option<&ControlHandle>,
+    output: &AtomicU8,
+    value: u8,
+) -> Result<(), String> {
+    if let Some(control) = control.filter(|control| control.range().0 == 0.0) {
+        control.set_hardware_pickup(0);
+        control.publish(control.range().1 * f64::from(value) / 127.0)
+    } else {
+        output.store(value, Ordering::Relaxed);
+        Ok(())
     }
-    Ok(())
 }
 
 fn apply_value_board(
@@ -837,6 +844,7 @@ impl ApcSession {
         name: String,
         board: crate::model::ApcValueBoard,
         controls: Vec<(ControlHandle, f64)>,
+        output_master: Arc<AtomicU8>,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
@@ -847,17 +855,30 @@ impl ApcSession {
                 eprintln!("APC ValueSequencer setup failed: {error}");
                 error
             })?;
-            let resolve = |id: &str| controls.iter().find(|(handle, _)| handle.id() == id)
-                .map(|(handle, _)| handle.clone()).ok_or_else(|| format!("Unknown APC control '{id}'"));
-            let grid = board.grid.iter().map(|id| resolve(id)).collect::<Result<Vec<_>, _>>()?;
+            let resolve = |id: &str| {
+                controls
+                    .iter()
+                    .find(|(handle, _)| handle.id() == id)
+                    .map(|(handle, _)| handle.clone())
+                    .ok_or_else(|| format!("Unknown APC control '{id}'"))
+            };
+            let grid = board
+                .grid
+                .iter()
+                .map(|id| resolve(id))
+                .collect::<Result<Vec<_>, _>>()?;
             let bank = board.bank.as_deref().map(resolve).transpose()?;
             let master = board.master.as_deref().map(resolve).transpose()?;
-            let alternate = board.alternate.as_ref().map(|(values, enabled)| {
-                let mut alternate = board.clone();
-                alternate.values = values.clone();
-                alternate.enabled = enabled.clone();
-                value_board_handles(&alternate, &controls)
-            }).transpose()?;
+            let alternate = board
+                .alternate
+                .as_ref()
+                .map(|(values, enabled)| {
+                    let mut alternate = board.clone();
+                    alternate.values = values.clone();
+                    alternate.enabled = enabled.clone();
+                    value_board_handles(&alternate, &controls)
+                })
+                .transpose()?;
             while !worker_stop.load(Ordering::Acquire) {
                 let (tx, rx): (SyncSender<Input>, Receiver<Input>) = mpsc::sync_channel(128);
                 let (_input, mut output) = match connect(&name, tx) {
@@ -872,25 +893,38 @@ impl ApcSession {
                 let mut pickups = [FaderPickup::default(); 8];
                 let mut previous_bank = false;
                 while !worker_stop.load(Ordering::Acquire) {
-                    let alternate_selected = bank.as_ref().is_some_and(|handle| handle.effective_value() >= 0.5);
+                    let alternate_selected = bank
+                        .as_ref()
+                        .is_some_and(|handle| handle.effective_value() >= 0.5);
                     if previous_bank != alternate_selected {
                         pickups = [FaderPickup::default(); 8];
                         previous_bank = alternate_selected;
                     }
                     let (active_values, active_enabled) = if alternate_selected {
-                        alternate.as_ref().map(|(v, e)| (v, e)).unwrap_or((&values, &enabled))
-                    } else { (&values, &enabled) };
+                        alternate
+                            .as_ref()
+                            .map(|(v, e)| (v, e))
+                            .unwrap_or((&values, &enabled))
+                    } else {
+                        (&values, &enabled)
+                    };
                     while let Ok(event) = rx.try_recv() {
                         if let Input::Fader(index, value) = event {
                             worker_faders[usize::from(index)].store(value, Ordering::Relaxed);
                         }
                         let result = if let Input::Fader(8, value) = event {
-                            publish_value_board_master(master.as_ref(), value)
+                            publish_master(master.as_ref(), &output_master, value)
                         } else if let Input::Grid(cell, true) = event {
                             let index = (7 - usize::from(cell) / 8) * 8 + usize::from(cell) % 8;
                             if let Some(handle) = grid.get(index) {
-                                handle.publish(if handle.effective_value() > 0.0 { 0.0 } else { 0.85 })
-                            } else { Ok(()) }
+                                handle.publish(if handle.effective_value() > 0.0 {
+                                    0.0
+                                } else {
+                                    0.85
+                                })
+                            } else {
+                                Ok(())
+                            }
                         } else {
                             apply_value_board(event, active_values, active_enabled, &mut pickups)
                         };
@@ -898,7 +932,9 @@ impl ApcSession {
                             eprintln!("APC ValueSequencer control error: {error}");
                         }
                     }
-                    if let Err(error) = refresh_value_board(&mut output, active_enabled, &grid, &mut last) {
+                    if let Err(error) =
+                        refresh_value_board(&mut output, active_enabled, &grid, &mut last)
+                    {
                         eprintln!("APC ValueSequencer LED refresh failed: {error}");
                         thread::sleep(Duration::from_secs(1));
                         break;
@@ -923,8 +959,9 @@ impl ApcSession {
 
     pub fn start(
         name: String,
-        performance: Performance,
+        performance: Option<Performance>,
         controls: Vec<(ControlHandle, f64)>,
+        output_master: Arc<AtomicU8>,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
@@ -932,7 +969,8 @@ impl ApcSession {
         let worker_faders = Arc::clone(&faders);
         let thread = thread::spawn(move || {
             let mut state = GridController::new();
-            let sequence = Arc::clone(&performance.sequencer);
+            let sequence = performance.as_ref().map(|p| &p.sequencer);
+            let mapping = performance.as_ref().and_then(|p| p.apc.as_ref());
             let handles = controls
                 .into_iter()
                 .map(|(handle, value)| (handle.id().to_owned(), (handle, value)))
@@ -949,8 +987,8 @@ impl ApcSession {
                 };
                 state.sent = None;
                 state.fader_pickups.fill(FaderPickup::default());
-                if let Err(error) =
-                    refresh(&mut output, &sequence, &mut state, performance.apc.as_ref())
+                if let Some(sequence) = sequence
+                    && let Err(error) = refresh(&mut output, sequence, &mut state, mapping)
                 {
                     eprintln!("APC initial LED refresh failed: {error}");
                     thread::sleep(Duration::from_secs(1));
@@ -961,10 +999,21 @@ impl ApcSession {
                         if let Input::Fader(index, value) = event {
                             worker_faders[usize::from(index)].store(value, Ordering::Relaxed);
                         }
-                        let result = if let Some(mapping) = &performance.apc {
-                            apply_authored(&mut state, event, &sequence, mapping, &handles)
-                        } else {
-                            state.apply(event, &sequence, Instant::now())
+                        let result = match (event, sequence, mapping) {
+                            (Input::Fader(8, value), _, _) => publish_master(
+                                mapping
+                                    .and_then(|m| handles.get(&m.master_control))
+                                    .map(|(handle, _)| handle),
+                                &output_master,
+                                value,
+                            ),
+                            (_, Some(sequence), Some(mapping)) => {
+                                apply_authored(&mut state, event, sequence, mapping, &handles)
+                            }
+                            (_, Some(sequence), None) => {
+                                state.apply(event, sequence, Instant::now())
+                            }
+                            _ => Ok(()),
                         };
                         if let Err(error) = result {
                             eprintln!("APC performance mapping error: {error}");
@@ -976,8 +1025,8 @@ impl ApcSession {
                     {
                         state.clear_armed = None;
                     }
-                    if let Err(error) =
-                        refresh(&mut output, &sequence, &mut state, performance.apc.as_ref())
+                    if let Some(sequence) = sequence
+                        && let Err(error) = refresh(&mut output, sequence, &mut state, mapping)
                     {
                         eprintln!("APC LED refresh failed: {error}");
                         thread::sleep(Duration::from_secs(1));
@@ -1136,13 +1185,10 @@ fn apply_authored(
             }
         }
         Input::Grid(_, false) => Ok(()),
+        Input::Fader(8, _) => Ok(()),
         Input::Fader(index, value) => {
             sync_fader_bank(state, mapping);
-            let id = if index == 8 {
-                &mapping.master_control
-            } else {
-                &mapping.fader_banks[state.fader_bank][usize::from(index)]
-            };
+            let id = &mapping.fader_banks[state.fader_bank][usize::from(index)];
             if id.is_empty() {
                 return Ok(());
             }
@@ -1720,31 +1766,7 @@ mod tests {
                 .count()
                 >= 8
         );
-        apply_authored(
-            &mut state,
-            Input::Fader(8, 0),
-            &sequence,
-            &mapping,
-            &handles,
-        )
-        .unwrap();
-        assert_eq!(handles["master"].0.override_value(), None);
-        apply_authored(
-            &mut state,
-            Input::Fader(8, 64),
-            &sequence,
-            &mapping,
-            &handles,
-        )
-        .unwrap();
-        apply_authored(
-            &mut state,
-            Input::Fader(8, 0),
-            &sequence,
-            &mapping,
-            &handles,
-        )
-        .unwrap();
+        publish_master(Some(&handles["master"].0), &AtomicU8::new(127), 0).unwrap();
         machine.process(&mut rendered);
         assert_eq!(rendered, vec![0.0; 480]);
 
@@ -1790,23 +1812,29 @@ mod value_board_apc_tests {
 
     #[test]
     fn master_fader_reaches_silence_and_unity_without_pickup() {
-        let graph = lua::read(r#"
+        let graph = lua::read(
+            r#"
             local g = meldritch.graph()
             local c = g:module("level", "constant", {value = 0.8})
             g:control("master", c, "value", {min = 0, max = 1})
             local o = g:module("out", "output")
             g:connect(c.out, o.input)
             return g
-        "#).unwrap();
+        "#,
+        )
+        .unwrap();
         let machine = compile(&graph).unwrap();
         let master = machine.control_handle("master").unwrap();
+        let output = AtomicU8::new(127);
         assert_eq!(decode(&[0xb0, 56, 0]), Some(Input::Fader(8, 0)));
-        publish_value_board_master(Some(&master), 0).unwrap();
+        publish_master(Some(&master), &output, 0).unwrap();
         assert_eq!(master.effective_value(), 0.0);
-        publish_value_board_master(Some(&master), 127).unwrap();
+        publish_master(Some(&master), &output, 127).unwrap();
         assert_eq!(master.effective_value(), 1.0);
-        publish_value_board_master(Some(&master), 64).unwrap();
+        publish_master(Some(&master), &output, 64).unwrap();
         assert_eq!(master.effective_value(), 64.0 / 127.0);
+        publish_master(None, &output, 0).unwrap();
+        assert_eq!(output.load(Ordering::Relaxed), 0);
     }
 
     #[test]

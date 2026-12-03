@@ -141,6 +141,7 @@ pub fn fill_interleaved<T: Sample + FromSample<f64>>(
     if channels == 0 || output.is_empty() {
         return;
     }
+    let gain = runtime.output_gain();
     runtime.begin_buffer();
     for chunk in output.chunks_mut(left.len() * channels) {
         let frames = chunk.len().div_ceil(channels);
@@ -153,7 +154,7 @@ pub fn fill_interleaved<T: Sample + FromSample<f64>>(
                 } else {
                     right[index]
                 };
-                *sample = T::from_sample(value.clamp(-1.0, 1.0));
+                *sample = T::from_sample((value * gain).clamp(-1.0, 1.0));
             }
         }
     }
@@ -172,6 +173,7 @@ pub fn fill_interleaved_timed<T: Sample + FromSample<f64>>(
     if channels == 0 || output.is_empty() {
         return;
     }
+    let gain = runtime.output_gain();
     if runtime.begin_buffer() {
         // This queue is scoped to the original revision. A replacement uses
         // ordinary rendering until the output and MIDI route are reopened.
@@ -193,7 +195,7 @@ pub fn fill_interleaved_timed<T: Sample + FromSample<f64>>(
             runtime.process_prepared(&mut scratch[..frames]);
         }
         for (frame, value) in chunk.chunks_mut(channels).zip(&scratch[..frames]) {
-            frame.fill(T::from_sample(value.clamp(-1.0, 1.0)));
+            frame.fill(T::from_sample((value * gain).clamp(-1.0, 1.0)));
         }
     }
 }
@@ -206,6 +208,7 @@ pub struct DeviceOutput {
     returned_runtime: Mutex<Receiver<LiveRuntime>>,
     retired_runtime: Mutex<Option<LiveRuntime>>,
     control: LiveControl,
+    pub(crate) master: Arc<AtomicU8>,
     controls: Vec<(ControlHandle, f64)>,
     screens: Vec<Screen>,
     navigation: Option<Navigation>,
@@ -330,7 +333,16 @@ impl DeviceOutput {
         let navigation = graph.navigation.clone();
         let performance = graph.performance.clone();
         let actions = graph.actions.clone();
-        let apc_mini = graph.devices.apc_mini.clone();
+        let apc_mini = graph.devices.apc_mini.clone().or_else(|| {
+            std::env::var_os("MELDRITCH_LAUNCHER_APP")?;
+            if let Ok(name) = std::env::var("APC_MINI_MIDI") {
+                return Some(name);
+            }
+            let name = "APC mini mk2:APC mini mk2 Control";
+            let ports = crate::midi_device::input_port_names().ok()?;
+            unique_name_match(&ports, name, "APC input").ok()?;
+            Some(name.to_owned())
+        });
         let apc_value_board = graph.apc_value_board.clone();
         let control_surfaces = graph.control_surfaces.clone();
         let controls: Vec<(ControlHandle, f64)> = machine
@@ -394,6 +406,7 @@ impl DeviceOutput {
         let quiesced = Arc::new(AtomicBool::new(false));
         let (return_runtime, returned_runtime) = sync_channel(1);
         let channels = usize::from(config.channels);
+        let master = Arc::clone(&runtime.master);
         macro_rules! build {
             ($sample:ty) => {{
                 let mut runtime = Some(runtime);
@@ -469,6 +482,7 @@ impl DeviceOutput {
             returned_runtime: Mutex::new(returned_runtime),
             retired_runtime: Mutex::new(None),
             control,
+            master,
             controls,
             screens,
             navigation,
@@ -574,6 +588,8 @@ impl DeviceOutput {
     }
     /// Add opt-in parameter banks after the application’s main APC bank.
     pub fn add_launcher_fader_banks(&mut self) {
+        let panel = crate::panel::Panel::new(self.controls.clone());
+        let groups = panel.groups(&self.screens, self.performance.as_ref(), 8);
         let Some(mapping) = self
             .performance
             .as_mut()
@@ -582,8 +598,7 @@ impl DeviceOutput {
         else {
             return;
         };
-        let panel = crate::panel::Panel::new(self.focus_controls.clone());
-        for group in panel.groups() {
+        for group in groups {
             let ids = group
                 .indices
                 .iter()
@@ -762,6 +777,9 @@ mod tests {
         let mut output = vec![0.0_f32; 301 * 2];
         fill_interleaved(&mut runtime, &mut output, 2, &mut scratch, &mut right);
         assert!(output.iter().all(|sample| *sample == 0.125));
+        runtime.master.store(0, Ordering::Relaxed);
+        fill_interleaved(&mut runtime, &mut output, 2, &mut scratch, &mut right);
+        assert!(output.iter().all(|sample| *sample == 0.0));
     }
 
     #[test]
