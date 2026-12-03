@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+LUA_ROOT="${MELDRITCH_LUA_ROOT:-$(dirname "$ROOT")/meldritch-lua}"
+UI_ROOT="${MELDRITCH_UI_ROOT:-$(dirname "$ROOT")/meldritch-ui}"
+shortcut="${0##*/}"
+application="$shortcut"
+case "$shortcut" in
+  pressure-system) application=pressure-system-live ;;
+  perform-application)
+    printf 'Run this launcher through an application shortcut in bin/.\n' >&2
+    exit 2
+    ;;
+esac
+APP="$LUA_ROOT/applications/$application"
+
+fail() {
+  printf '%s: %s\n' "$shortcut" "$*" >&2
+  exit 1
+}
+
+[[ -f "$ROOT/Cargo.toml" ]] ||
+  fail "engine checkout not found: $ROOT"
+APP="$(cd -- "$APP" 2>/dev/null && pwd)" ||
+  fail "Lua application directory not found: $LUA_ROOT/applications/$application"
+[[ -f "$APP/application.json" ]] ||
+  fail "Lua application not found: $APP"
+LUA_ROOT="$(cd -- "$LUA_ROOT" && pwd)"
+[[ -f "$LUA_ROOT/libraries/catalog.json" ]] ||
+  fail "Lua library catalog missing"
+[[ -f "$UI_ROOT/package.json" ]] ||
+  fail "UI checkout not found: $UI_ROOT"
+
+UI_ROOT="$(cd -- "$UI_ROOT" && pwd)"
+
+command -v cargo >/dev/null || fail 'cargo is not installed'
+command -v npm >/dev/null || fail 'npm is not installed'
+
+# The isolation helper belongs to vst3-host, NOT meldritch2.
+# Building meldritch2 --bins does not build dependency binaries.
+
+printf '\n==> Building engine and VST3 helper\n'
+
+VST3_MANIFEST="$ROOT/crates/meldritch2/vendor/vst3-host/Cargo.toml"
+[[ -f "$VST3_MANIFEST" ]] ||
+  fail "VST3 host manifest missing: $VST3_MANIFEST"
+
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+case "$CARGO_TARGET_DIR" in
+  /*) ;;
+  *) CARGO_TARGET_DIR="$ROOT/$CARGO_TARGET_DIR" ;;
+esac
+
+(
+  cd "$ROOT"
+  cargo build --release -p meldritch2 --bins
+)
+
+cargo build \
+  --release \
+  --manifest-path "$VST3_MANIFEST" \
+  --features process-isolation \
+  --bin vst3-host-helper
+
+ENGINE="$CARGO_TARGET_DIR/release/meldritch2"
+HELPER="$CARGO_TARGET_DIR/release/vst3-host-helper"
+
+[[ -x "$ENGINE" ]] || fail "Engine missing: $ENGINE"
+[[ -x "$HELPER" ]] || fail "VST3 helper missing: $HELPER"
+
+export VST3_HOST_HELPER_PATH="$HELPER"
+
+printf '\n==> Preparing browser UI\n'
+
+if [[ ! -d "$UI_ROOT/node_modules" ]]; then
+  (
+    cd "$UI_ROOT"
+    npm ci
+  )
+fi
+
+need_ui_build=0
+[[ -f "$UI_ROOT/dist/index.html" ]] || need_ui_build=1
+
+if (( ! need_ui_build )); then
+  if find "$UI_ROOT/src" "$UI_ROOT/public" \
+    -type f -newer "$UI_ROOT/dist/index.html" \
+    -print -quit 2>/dev/null | grep -q .; then
+    need_ui_build=1
+  fi
+
+  for file in \
+    package.json \
+    package-lock.json \
+    vite.config.ts \
+    vite.config.js \
+    index.html \
+    tsconfig.json
+  do
+    if [[ -f "$UI_ROOT/$file" &&
+          "$UI_ROOT/$file" -nt "$UI_ROOT/dist/index.html" ]]; then
+      need_ui_build=1
+    fi
+  done
+fi
+
+if (( need_ui_build )); then
+  (
+    cd "$UI_ROOT"
+    npm run build
+  )
+else
+  printf 'Frontend unchanged; reusing dist.\n'
+fi
+
+[[ -f "$UI_ROOT/dist/index.html" ]] ||
+  fail 'UI build did not produce dist/index.html'
+
+export MELDRITCH_UI_DIST="$UI_ROOT/dist"
+export MELDRITCH_LUA_CATALOG="$LUA_ROOT/libraries/catalog.json"
+
+case "$shortcut" in
+  self-reproducing-playground)
+    export MELDRITCH_PLAYGROUND_NATIVE_ONLY="${MELDRITCH_PLAYGROUND_NATIVE_ONLY:-1}"
+    export MELDRITCH_PLAYGROUND_SOURCE="${MELDRITCH_PLAYGROUND_SOURCE:-$APP/main.lua}"
+    ;;
+  serum-playground)
+    printf 'Browser: http://127.0.0.1:8080/#credential=%s\n\n' "${MELDRITCH_SERUM_TOKEN:-serum-playground}"
+    ;;
+esac
+
+cd "$ROOT"
+exec "$ENGINE" perform "$APP" "$@"

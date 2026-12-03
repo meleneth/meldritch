@@ -99,6 +99,11 @@ both consume the immutable revision recorded in `contracts.lock`.
 
 ## Try the current system
 
+With `meldritch-lua` and `meldritch-ui` checked out alongside the engine, run
+an application shortcut such as `bin/groovebox` or
+`bin/self-reproducing-playground`. Set `MELDRITCH_LUA_ROOT` or
+`MELDRITCH_UI_ROOT` if either checkout is elsewhere.
+
 ```sh
 cargo run -p meldritch2 -- /path/to/meldritch-lua/examples/engine/01-basic.lua
 cargo run -p meldritch2 -- perform /path/to/meldritch-lua/applications/groovebox
