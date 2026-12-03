@@ -330,6 +330,55 @@ struct LuaWebPlane {
     application: Rc<RefCell<crate::web::Application>>,
     id: String,
 }
+struct LuaPianoRoll {
+    options: Rc<RefCell<crate::web::PianoRollOptions>>,
+    sequencer: Arc<crate::sequencer::SequencerControl>,
+    tracks: Vec<usize>,
+}
+
+impl UserData for LuaPianoRoll {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_method("hide", |_, this, field: String| {
+            this.options.borrow_mut().hidden.insert(field);
+            Ok(())
+        });
+        methods.add_method("lock", |_, this, (field, value): (String, Value)| {
+            let value = match value {
+                Value::Nil => serde_json::Value::Null,
+                Value::Boolean(value) => value.into(),
+                Value::Integer(value) => value.into(),
+                _ => {
+                    return Err(mlua::Error::external(
+                        "editor overrides require an integer or boolean",
+                    ));
+                }
+            };
+            if !value.is_null() {
+                if field == "steps" {
+                    let steps = value
+                        .as_u64()
+                        .and_then(|steps| usize::try_from(steps).ok())
+                        .ok_or_else(|| mlua::Error::external("Invalid step count"))?;
+                    this.sequencer
+                        .lock_note_editor_length(&this.tracks, steps)
+                        .map_err(mlua::Error::external)?;
+                } else {
+                    crate::web::configure_piano_roll(
+                        &this.sequencer,
+                        &this.tracks,
+                        &field,
+                        &value,
+                        None,
+                    )
+                    .map_err(mlua::Error::external)?;
+                }
+            }
+            this.options.borrow_mut().locked.insert(field);
+            Ok(())
+        });
+    }
+}
+
 impl UserData for LuaSample {}
 impl UserData for LuaSequencerTrack {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
@@ -849,16 +898,32 @@ impl UserData for LuaWebPlane {
             if plane.controls.iter().any(|control| control.id() == id) {
                 return Err(mlua::Error::external("duplicate plane control id"));
             }
+            if let Some(key) = spec.get::<Option<u8>>("reference_key")? {
+                if key >= 24 {
+                    return Err(mlua::Error::external("reference_key must be 0..23 (C major through B minor)"));
+                }
+                native.control.configure_note_editor(&tracks, crate::sequencer::NoteEditorSettings {
+                    keyed: true,
+                    tonic: key % 12,
+                    minor: key >= 12,
+                    ..Default::default()
+                }).map_err(mlua::Error::external)?;
+            } else if spec.get::<Option<bool>>("keyed")?.unwrap_or(true) {
+                native.control.initialize_note_editor(&tracks);
+            }
+            native.control.initialize_note_editor_lengths(&tracks, steps);
+            let options = Rc::new(RefCell::new(crate::web::PianoRollOptions::default()));
             plane.controls.push(crate::web::PlaneControl::PianoRoll {
                 id,
                 label,
                 sequencer: Arc::clone(&native.control),
-                tracks,
+                tracks: tracks.clone(),
                 steps,
                 pitch_min,
                 pitch_max,
+                options: Rc::clone(&options),
             });
-            Ok(())
+            Ok(LuaPianoRoll { options, sequencer: Arc::clone(&native.control), tracks })
         });
         methods.add_method("drum_grid", |_, this, spec: Table| {
             let id: String = spec.get("id")?;

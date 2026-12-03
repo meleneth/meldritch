@@ -27,6 +27,48 @@ pub struct NoteEvent {
     pub legato: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct NoteEditorSettings {
+    pub mono: bool,
+    pub keyed: bool,
+    pub tonic: u8,
+    pub minor: bool,
+    pub transpose: i8,
+    pub clock_divider: Option<u8>,
+}
+
+impl NoteEditorSettings {
+    const MAJOR: [i16; 7] = [0, 2, 4, 5, 7, 9, 11];
+    const MINOR: [i16; 7] = [0, 2, 3, 5, 7, 8, 10];
+
+    fn scale(self) -> [i16; 7] {
+        if self.minor { Self::MINOR } else { Self::MAJOR }
+    }
+
+    // Keep the octave relative to C when lifting MIDI notes into degree space.
+    pub(crate) fn degree(self, midi: u8) -> Option<i16> {
+        let relative = i16::from(midi) - i16::from(self.tonic);
+        let pitch_class = relative.rem_euclid(12);
+        self.scale()
+            .iter()
+            .position(|&pitch| pitch == pitch_class)
+            .map(|degree| relative.div_euclid(12) * 7 + degree as i16)
+    }
+
+    pub(crate) fn pitch(self, degree: i16) -> Option<u8> {
+        let midi = i16::from(self.tonic)
+            + degree.div_euclid(7) * 12
+            + self.scale()[degree.rem_euclid(7) as usize];
+        u8::try_from(midi).ok().filter(|&midi| midi < 128)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct NoteEditor {
+    reference: NoteEditorSettings,
+    settings: NoteEditorSettings,
+}
+
 #[derive(Clone, Debug)]
 struct LogicalTrackGroup {
     tracks: Vec<usize>,
@@ -47,6 +89,7 @@ pub struct Pattern {
     /// Tracks compiled from bounded logical note lanes. Scene changes insert
     /// one low sample before their first note so envelopes retrigger cleanly.
     pub note_tracks: [bool; MAX_TRACKS],
+    clock_dividers: [Option<u8>; MAX_TRACKS],
 }
 
 impl Default for Pattern {
@@ -58,6 +101,7 @@ impl Default for Pattern {
             offsets: [[0.0; MAX_STEPS]; MAX_TRACKS],
             lengths: [16; MAX_TRACKS],
             note_tracks: [false; MAX_TRACKS],
+            clock_dividers: [None; MAX_TRACKS],
         }
     }
 }
@@ -68,6 +112,7 @@ struct PublishedPattern {
     authored: Vec<Pattern>,
     memberships: Vec<[u8; MAX_TRACKS]>,
     note_events: BTreeMap<(usize, usize), Vec<NoteEvent>>,
+    note_editors: BTreeMap<usize, NoteEditor>,
     pending_revision: bool,
 }
 
@@ -175,6 +220,7 @@ impl SequencerControl {
                 authored: vec![initial],
                 memberships: vec![[0; MAX_TRACKS]],
                 note_events: BTreeMap::new(),
+                note_editors: BTreeMap::new(),
                 pending_revision: true,
             }),
             logical_tracks: Mutex::new(BTreeMap::new()),
@@ -546,64 +592,13 @@ impl SequencerControl {
 
         let mut ordered = events.to_vec();
         ordered.sort_by_key(|event| (event.step, event.id));
-        let mut available = vec![0usize; tracks.len()];
-        let mut active = vec![None::<(usize, usize)>; tracks.len()];
-        let mut assignments = Vec::<(usize, NoteEvent, usize)>::with_capacity(ordered.len());
-        for event in &ordered {
-            let start = usize::from(event.step);
-            let voice =
-                if let Some(voice) = available.iter().position(|available| *available <= start) {
-                    voice
-                } else {
-                    let Some((voice, (_, previous))) = active
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(voice, active)| active.map(|active| (voice, active)))
-                        .min_by_key(|(voice, (started, _))| (*started, *voice))
-                    else {
-                        return Err("piano roll voice allocator has no active voice".into());
-                    };
-                    let previous_start = usize::from(assignments[previous].1.step);
-                    if previous_start == start {
-                        return Err(format!(
-                            "piano roll chord at step {} exceeds its {} simultaneous voices",
-                            start + 1,
-                            tracks.len()
-                        ));
-                    }
-                    assignments[previous].2 = start - previous_start;
-                    voice
-                };
-            available[voice] = start + usize::from(event.duration);
-            let assignment = assignments.len();
-            active[voice] = Some((start, assignment));
-            assignments.push((voice, *event, usize::from(event.duration)));
-        }
-
         let mut state = self
             .pattern
             .lock()
             .map_err(|_| "sequencer pattern state poisoned")?;
-        if pattern >= state.authored.len() {
-            return Err("unknown pattern".into());
-        }
-        let target = &mut state.authored[pattern];
-        for &track in tracks {
-            target.velocities[track].fill(0.0);
-            target.pitches_hz[track].fill(440.0);
-            target.gates[track].fill(0.5);
-            target.offsets[track].fill(0.0);
-            target.lengths[track] = length as u8;
-            target.note_tracks[track] = true;
-        }
-        for (voice, event, sounding_duration) in assignments {
-            let track = tracks[voice];
-            let step = usize::from(event.step);
-            target.pitches_hz[track][step] =
-                (440.0 * 2.0_f64.powf((f64::from(event.pitch) - 69.0) / 12.0)) as f32;
-            target.velocities[track][step] = f32::from(event.velocity) / 127.0;
-            target.gates[track][step] = sounding_duration as f32;
-        }
+        let editor = state.note_editors.get(&tracks[0]).copied();
+        let target = state.authored.get_mut(pattern).ok_or("unknown pattern")?;
+        Self::write_note_lanes(target, tracks, length, &ordered, editor)?;
         state.note_events.insert((pattern, tracks[0]), ordered);
         state.pending_revision = true;
         drop(state);
@@ -621,6 +616,231 @@ impl SequencerControl {
             group.default_pitch = events.first().map(|event| event.pitch);
         }
         Ok(())
+    }
+
+    fn write_note_lanes(
+        target: &mut Pattern,
+        tracks: &[usize],
+        length: usize,
+        events: &[NoteEvent],
+        editor: Option<NoteEditor>,
+    ) -> Result<(), String> {
+        let voice_count = if editor.is_some_and(|editor| editor.settings.mono) {
+            1
+        } else {
+            tracks.len()
+        };
+        let mut available = vec![0usize; tracks.len()];
+        let mut active = vec![None::<(usize, usize)>; tracks.len()];
+        let mut assignments = Vec::<(usize, NoteEvent, usize)>::with_capacity(events.len());
+        for event in events {
+            let start = usize::from(event.step);
+            let voice = if let Some(voice) = available
+                .iter()
+                .take(voice_count)
+                .position(|available| *available <= start)
+            {
+                voice
+            } else if editor.is_some_and(|editor| editor.settings.mono) {
+                return Err(format!(
+                    "Mono requires non-overlapping notes (step {})",
+                    start + 1
+                ));
+            } else {
+                let Some((voice, (_, previous))) = active
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(voice, active)| active.map(|active| (voice, active)))
+                    .min_by_key(|(voice, (started, _))| (*started, *voice))
+                else {
+                    return Err("piano roll voice allocator has no active voice".into());
+                };
+                let previous_start = usize::from(assignments[previous].1.step);
+                if previous_start == start {
+                    return Err(format!(
+                        "piano roll chord at step {} exceeds its {} simultaneous voices",
+                        start + 1,
+                        voice_count
+                    ));
+                }
+                assignments[previous].2 = start - previous_start;
+                voice
+            };
+            available[voice] = start + usize::from(event.duration);
+            let assignment = assignments.len();
+            active[voice] = Some((start, assignment));
+            assignments.push((voice, *event, usize::from(event.duration)));
+        }
+
+        let assignments = assignments
+            .into_iter()
+            .map(|(voice, event, duration)| {
+                let pitch = if let Some(editor) = editor.filter(|editor| editor.settings.keyed) {
+                    editor
+                        .reference
+                        .degree(event.pitch)
+                        .filter(|&degree| editor.settings.pitch(degree).is_some())
+                        .and_then(|degree| {
+                            editor
+                                .settings
+                                .pitch(degree + i16::from(editor.settings.transpose))
+                        })
+                        .ok_or_else(|| {
+                            format!("Note {} falls outside the key or MIDI range", event.id)
+                        })?
+                } else {
+                    event.pitch
+                };
+                Ok((voice, event, duration, pitch))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        for &track in tracks {
+            target.velocities[track].fill(0.0);
+            target.pitches_hz[track].fill(440.0);
+            target.gates[track].fill(0.5);
+            target.offsets[track].fill(0.0);
+            target.lengths[track] = length as u8;
+            target.note_tracks[track] = true;
+            target.clock_dividers[track] = editor.and_then(|editor| editor.settings.clock_divider);
+        }
+        for (voice, event, sounding_duration, pitch) in assignments {
+            let track = tracks[voice];
+            let step = usize::from(event.step);
+            target.pitches_hz[track][step] =
+                (440.0 * 2.0_f64.powf((f64::from(pitch) - 69.0) / 12.0)) as f32;
+            target.velocities[track][step] = f32::from(event.velocity) / 127.0;
+            target.gates[track][step] = sounding_duration as f32;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn note_editor(
+        &self,
+        track: usize,
+    ) -> Option<(NoteEditorSettings, NoteEditorSettings)> {
+        let state = self.pattern.lock().ok()?;
+        let editor = state.note_editors.get(&track)?;
+        Some((editor.reference, editor.settings))
+    }
+
+    pub(crate) fn initialize_note_editor_lengths(&self, tracks: &[usize], default_length: usize) {
+        if let Ok(mut state) = self.pattern.lock() {
+            for index in 0..state.authored.len() {
+                if !state.note_events.contains_key(&(index, tracks[0])) {
+                    for &track in tracks {
+                        state.authored[index].lengths[track] = default_length as u8;
+                    }
+                    state.pending_revision = true;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn lock_note_editor_length(
+        &self,
+        tracks: &[usize],
+        length: usize,
+    ) -> Result<(), String> {
+        if !(1..=MAX_STEPS).contains(&length) {
+            return Err("Invalid step count".into());
+        }
+        let mut state = self
+            .pattern
+            .lock()
+            .map_err(|_| "sequencer pattern state poisoned")?;
+        if state
+            .note_events
+            .iter()
+            .filter(|((_, track), _)| *track == tracks[0])
+            .flat_map(|(_, events)| events)
+            .any(|note| usize::from(note.step) + usize::from(note.duration) > length)
+        {
+            return Err("Remove or shorten notes outside the new step count first".into());
+        }
+        for pattern in &mut state.authored {
+            for &track in tracks {
+                pattern.lengths[track] = length as u8;
+            }
+        }
+        state.pending_revision = true;
+        Ok(())
+    }
+
+    pub(crate) fn initialize_note_editor(&self, tracks: &[usize]) {
+        if self.note_editor(tracks[0]).is_some() {
+            return;
+        }
+        let settings = self.pattern.lock().ok().and_then(|state| {
+            let pitches = state
+                .note_events
+                .iter()
+                .filter(|((_, track), _)| *track == tracks[0])
+                .flat_map(|(_, events)| events.iter().map(|note| note.pitch))
+                .collect::<std::collections::BTreeSet<_>>();
+            (0..24)
+                .map(|key| NoteEditorSettings {
+                    tonic: key % 12,
+                    minor: key >= 12,
+                    keyed: true,
+                    ..Default::default()
+                })
+                .find(|settings| {
+                    pitches
+                        .iter()
+                        .all(|&pitch| settings.degree(pitch).is_some())
+                })
+        });
+        if let Some(settings) = settings {
+            let _ = self.configure_note_editor(tracks, settings);
+        }
+    }
+
+    pub(crate) fn configure_note_editor(
+        &self,
+        tracks: &[usize],
+        settings: NoteEditorSettings,
+    ) -> Result<(), String> {
+        if tracks.is_empty()
+            || settings.tonic >= 12
+            || !(-7..=7).contains(&settings.transpose)
+            || settings
+                .clock_divider
+                .is_some_and(|divisor| !(1..=16).contains(&divisor))
+        {
+            return Err("Invalid note editor settings".into());
+        }
+        let mut state = self
+            .pattern
+            .lock()
+            .map_err(|_| "sequencer pattern state poisoned")?;
+        let previous = state.note_editors.get(&tracks[0]);
+        let reference = previous
+            .filter(|editor| editor.settings.keyed)
+            .map_or(settings, |editor| editor.reference);
+        let editor = NoteEditor {
+            reference,
+            settings,
+        };
+        let mut revisions = Vec::new();
+        for (&(index, track), notes) in &state.note_events {
+            if track != tracks[0] {
+                continue;
+            }
+            let mut pattern = state.authored[index];
+            let length = usize::from(pattern.lengths[track]);
+            Self::write_note_lanes(&mut pattern, tracks, length, notes, Some(editor))?;
+            revisions.push((index, pattern));
+        }
+        for (index, pattern) in revisions {
+            state.authored[index] = pattern;
+        }
+        state.note_editors.insert(tracks[0], editor);
+        state.pending_revision = true;
+        Ok(())
+    }
+
+    pub(crate) fn note_editor_position(&self, track: usize) -> u8 {
+        self.clip_positions[track].load(Ordering::Acquire)
     }
 
     pub fn note_events(&self, pattern: usize, first_track: usize) -> Vec<NoteEvent> {
@@ -1758,7 +1978,25 @@ pub(crate) struct SequencerRuntime {
     sample_position: u64,
     active_pattern: usize,
     clip_launch_steps: [usize; MAX_TRACKS],
+    note_clocks: [Option<NoteClock>; MAX_TRACKS],
     scheduled: [[Option<ScheduledEvent>; 2]; MAX_TRACKS],
+}
+
+#[derive(Clone, Copy, Debug)]
+struct NoteClock {
+    divisor: u8,
+    phase: u16,
+    step: usize,
+}
+
+impl NoteClock {
+    fn advance(&mut self) -> Option<usize> {
+        crate::units::counter::divide_pulse(&mut self.phase, u16::from(self.divisor)).then(|| {
+            let step = self.step;
+            self.step = self.step.wrapping_add(1);
+            step
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1800,6 +2038,7 @@ impl SequencerRuntime {
             sample_position: 0,
             active_pattern,
             clip_launch_steps: [0; MAX_TRACKS],
+            note_clocks: [None; MAX_TRACKS],
             scheduled: [[None; 2]; MAX_TRACKS],
         }
     }
@@ -1894,6 +2133,7 @@ impl SequencerRuntime {
             3 => {
                 self.step = 0;
                 self.clip_launch_steps.fill(0);
+                self.note_clocks.fill(None);
                 self.frames_until_step = 0.0;
                 self.clear_scheduled();
                 self.gates.fill(0.0);
@@ -1948,8 +2188,8 @@ impl SequencerRuntime {
             }
             let cycle = self.pattern.lengths[..self.control.track_count()]
                 .iter()
-                .copied()
-                .map(usize::from)
+                .zip(self.pattern.clock_dividers)
+                .map(|(&length, divisor)| usize::from(length) * usize::from(divisor.unwrap_or(1)))
                 .max()
                 .unwrap_or(1)
                 .max(1);
@@ -1999,6 +2239,7 @@ impl SequencerRuntime {
                 self.active_pattern = active_pattern;
                 self.step = 0;
                 self.clip_launch_steps.fill(0);
+                self.note_clocks.fill(None);
                 for track in 0..self.control.track_count() {
                     self.control.active_clip_overrides[track].store(NONE, Ordering::Release);
                 }
@@ -2068,29 +2309,54 @@ impl SequencerRuntime {
                 || self.timeline.stop_step == Some(next_position);
             for track in 0..self.control.track_count() {
                 let length = usize::from(self.pattern.lengths[track]).max(1);
-                let track_step = self.step.wrapping_sub(self.clip_launch_steps[track]) % length;
+                let undivided_step = self.step.wrapping_sub(self.clip_launch_steps[track]);
+                let mut track_step = undivided_step;
+                let mut track_frames = step_frames;
+                if let Some(divisor) = self.pattern.clock_dividers[track] {
+                    let clock = &mut self.note_clocks[track];
+                    if clip_launched[track] || clock.is_none_or(|clock| clock.divisor != divisor) {
+                        let step = if clip_launched[track] {
+                            0
+                        } else {
+                            clock.map_or(undivided_step, |clock| clock.step)
+                        };
+                        *clock = Some(NoteClock {
+                            divisor,
+                            phase: 0,
+                            step,
+                        });
+                    }
+                    let Some(next) = clock.as_mut().and_then(NoteClock::advance) else {
+                        continue;
+                    };
+                    track_step = next;
+                    track_frames *= f64::from(divisor);
+                } else {
+                    self.note_clocks[track] = None;
+                }
+                let track_step = track_step % length;
                 self.control.clip_positions[track].store(track_step as u8, Ordering::Release);
                 let offset = self.pattern.offsets[track][track_step] as f64;
                 if offset >= 0.0 || pattern_reloaded || clip_launched[track] {
-                    let displaced = (offset.max(0.0) * step_frames).round() as u64
+                    let displaced = (offset.max(0.0) * track_frames).round() as u64
                         + u64::from(scene_changed && self.pattern.note_tracks[track]);
                     self.schedule_step(
                         track,
                         track_step,
                         sample_position.saturating_add(displaced),
-                        step_frames,
+                        track_frames,
                     );
                 }
                 if !next_is_timeline_boundary {
                     let next_step = (track_step + 1) % length;
                     let next_offset = self.pattern.offsets[track][next_step] as f64;
                     if next_offset < 0.0 {
-                        let displaced = ((1.0 + next_offset) * step_frames).round() as u64;
+                        let displaced = ((1.0 + next_offset) * track_frames).round() as u64;
                         self.schedule_step(
                             track,
                             next_step,
                             sample_position.saturating_add(displaced),
-                            step_frames,
+                            track_frames,
                         );
                     }
                 }
@@ -2351,6 +2617,64 @@ mod tests {
         invalid.step = 15;
         invalid.duration = 2;
         assert!(control.set_note_events(0, &[0, 1], 16, &[invalid]).is_err());
+    }
+
+    #[test]
+    fn note_editor_keeps_degrees_and_divides_the_track_clock() {
+        let control = SequencerControl::new("editor".into(), 120.0, 16, 4).unwrap();
+        for name in ["First", "Second"] {
+            control.add_track(name.into()).unwrap();
+        }
+        let first = NoteEvent {
+            id: 1,
+            step: 0,
+            pitch: 60,
+            velocity: 127,
+            duration: 1,
+            legato: false,
+        };
+        let second = NoteEvent {
+            id: 2,
+            step: 1,
+            pitch: 64,
+            ..first
+        };
+        let tracks = [0, 1];
+        control
+            .set_note_events(0, &tracks, 24, &[first, second])
+            .unwrap();
+        control.initialize_note_editor(&tracks);
+        let (reference, mut settings) = control.note_editor(0).unwrap();
+        assert_eq!(reference.degree(64), Some(37));
+        settings.tonic = 2;
+        settings.transpose = 3;
+        settings.mono = true;
+        settings.clock_divider = Some(2);
+        control.configure_note_editor(&tracks, settings).unwrap();
+        let authored = control.pattern_at(0).unwrap();
+        assert_eq!(SequencerControl::midi_pitch(authored.pitches_hz[0][0]), 67);
+        assert_eq!(SequencerControl::midi_pitch(authored.pitches_hz[0][1]), 71);
+        assert_eq!(control.note_events(0, 0), [first, second]);
+        assert_eq!(control.pattern_length(0, 0), Some(24));
+        assert!(
+            control
+                .set_note_events(0, &tracks, 1, &[first, second])
+                .is_err()
+        );
+        assert!(
+            control
+                .set_note_events(0, &tracks, 24, &[first, NoteEvent { step: 0, ..second }])
+                .is_err()
+        );
+        let mut runtime = SequencerRuntime::new(control);
+        let mut triggers = Vec::new();
+        for sample in 0..40 {
+            runtime.begin_frame(100.0);
+            if runtime.trigger(0) > 0.0 {
+                triggers.push(sample);
+            }
+        }
+        assert_eq!(triggers, [0, 25]);
     }
 
     #[test]

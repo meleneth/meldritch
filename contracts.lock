@@ -1,10 +1,10 @@
 {
   "repository": "meldritch-contracts",
-  "revision": "a3d9323d30eb2847b5487d8c97e34531e1ccba03",
+  "revision": "42da5a54b02fd6907f33b6c5f4368371208c7d75",
   "lua_host_api": "1.0.0",
   "web_protocol": "1.0.0",
   "artifacts": {
     "meldritch-lua-contract-1.0.0.tar.gz": "5e510ff81b5cb7500bdcdedbb63c1634e4bd8a4d0703457b81519d5cecdb73d2",
-    "meldritch-web-contract-1.0.0.tar.gz": "05febf5f3ffe37c97c9641416652f7d83809fc68ac7a6d75ba3aa76c8cc7cb5b"
+    "meldritch-web-contract-1.0.0.tar.gz": "a7e7445fb27b8386b3acdc07548db28b85c8fe2127785474a58b7b9255b58c8a"
   }
 }

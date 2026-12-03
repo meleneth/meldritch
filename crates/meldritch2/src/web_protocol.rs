@@ -66,6 +66,14 @@ pub enum ClientMessage {
         pattern: usize,
         id: u32,
     },
+    #[serde(rename = "piano.configure")]
+    PianoConfigure {
+        plane: String,
+        control: String,
+        pattern: usize,
+        field: PianoSetting,
+        value: PianoSettingValue,
+    },
     #[serde(rename = "drum.hit.toggle")]
     DrumHitToggle {
         plane: String,
@@ -163,6 +171,23 @@ pub enum AdsrParameter {
     Release,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PianoSetting {
+    Steps,
+    Key,
+    Mono,
+    Clock,
+    Transpose,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum PianoSettingValue {
+    Number(i64),
+    Toggle(bool),
+}
+
 impl ClientMessage {
     pub fn into_value(self) -> Value {
         serde_json::to_value(self).expect("typed Web messages serialize")
@@ -180,6 +205,7 @@ pub fn known_client_type(kind: &str) -> bool {
             | "note.create"
             | "note.update"
             | "note.delete"
+            | "piano.configure"
             | "drum.hit.toggle"
             | "drum.hit.velocity"
             | "drum.mute"

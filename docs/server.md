@@ -302,6 +302,35 @@ stop, restart, and pattern changes clear gates and scheduled work. A pattern
 change inserts a single low sample before a logical note lane's first event so
 ADSR modules retrigger deterministically.
 
+The browser uses the same piano roll for authored planes and launcher-generated
+note tracks. It displays up to 16 steps at a time and pages by eight. Set
+`steps` on the widget to override the default for an empty note pattern. Step
+count, Mono/Poly, clock division, key, and playback transposition are editable in
+the roll. Shortening a pattern or switching to Mono rejects edits that would
+cut notes or discard overlapping notes. Clock division counts incoming
+sequencer ticks for the logical track. Other tracks continue on their own clocks.
+
+For a track with authored pitches in a known key, pass `reference_key` when
+creating the roll. Use 0–11 for C–B major and 12–23 for C–B minor. The
+editor interprets the authored notes as degrees of that key. Changing the
+displayed key and using the transpose pad preserve those degrees. A roll
+without an explicit reference uses a key that fits its existing patterns
+when one is available. For a chromatic part, pass `keyed=false` and hide
+the key picker.
+
+The roll handle can hide controls or lock them at their authored value.
+`lock` also accepts an explicit value. Valid setting names are `key`,
+`transpose`, `mono`, `clock`, and `steps`. Hide `paging`, `transforms`,
+`delete`, or `notes` to omit those parts of the editor.
+
+```lua
+local roll = plane:piano_roll {
+  id = "bass_notes", label = "Bass", track = bass, reference_key = 12,
+}
+roll:hide("transforms")
+roll:lock("clock", 2)
+```
+
 ### Live MIDI arpeggiator
 
 `meldritch-interface` owns the shared timestamped MIDI, tempo, port-domain, and

@@ -147,6 +147,12 @@ pub struct Role {
     pub controls: Option<BTreeSet<String>>,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct PianoRollOptions {
+    pub hidden: BTreeSet<String>,
+    pub locked: BTreeSet<String>,
+}
+
 #[derive(Clone)]
 pub struct ControlPlane {
     pub id: String,
@@ -190,6 +196,7 @@ pub enum PlaneControl {
         steps: usize,
         pitch_min: u8,
         pitch_max: u8,
+        options: Rc<RefCell<PianoRollOptions>>,
     },
     DrumGrid {
         id: String,
@@ -260,6 +267,62 @@ impl PlaneControl {
             | Self::Presets { id, .. } => id,
         }
     }
+}
+
+pub(crate) fn configure_piano_roll(
+    sequencer: &SequencerControl,
+    tracks: &[usize],
+    field: &str,
+    value: &Value,
+    pattern: Option<u64>,
+) -> Result<(), String> {
+    if field == "steps" {
+        let pattern = pattern
+            .and_then(|value| usize::try_from(value).ok())
+            .unwrap_or_else(|| sequencer.active_pattern());
+        let steps = value
+            .as_u64()
+            .and_then(|value| usize::try_from(value).ok())
+            .ok_or("Invalid step count")?;
+        return sequencer.edit_note_events(pattern, tracks, steps, |notes| {
+            if notes
+                .iter()
+                .any(|note| usize::from(note.step) + usize::from(note.duration) > steps)
+            {
+                return Err("Remove or shorten notes outside the new step count first".into());
+            }
+            Ok(())
+        });
+    }
+    let mut settings = sequencer
+        .note_editor(tracks[0])
+        .map(|(_, settings)| settings)
+        .unwrap_or_default();
+    match field {
+        "mono" => settings.mono = value.as_bool().ok_or("Invalid voice mode")?,
+        "key" => {
+            let key = value.as_u64().filter(|&v| v < 24).ok_or("Invalid key")?;
+            settings.keyed = true;
+            settings.tonic = (key % 12) as u8;
+            settings.minor = key >= 12;
+        }
+        "clock" => {
+            settings.clock_divider = Some(
+                value
+                    .as_u64()
+                    .filter(|&value| (1..=16).contains(&value))
+                    .ok_or("Clock divider must be 1..16")? as u8,
+            );
+        }
+        "transpose" if settings.keyed => {
+            settings.transpose = value
+                .as_i64()
+                .and_then(|v| i8::try_from(v).ok())
+                .ok_or("Invalid transpose degree")?;
+        }
+        _ => return Err("Unknown editor setting".into()),
+    }
+    sequencer.configure_note_editor(tracks, settings)
 }
 
 fn parse_note_command(
@@ -500,6 +563,8 @@ impl Application {
             let note_tracks = sequence.logical_note_tracks();
             for (track, name) in sequence.track_names().into_iter().enumerate() {
                 let widget = if let Some(voices) = note_tracks.get(&track) {
+                    sequence.initialize_note_editor(voices);
+                    sequence.initialize_note_editor_lengths(voices, 16);
                     PlaneControl::PianoRoll {
                         id: "notes".into(),
                         label: name.clone(),
@@ -508,6 +573,7 @@ impl Application {
                         steps: sequence.steps,
                         pitch_min: 0,
                         pitch_max: 127,
+                        options: Default::default(),
                     }
                 } else if note_tracks.values().any(|voices| voices.contains(&track)) {
                     continue;
@@ -726,9 +792,9 @@ impl Application {
                             json!({"id":id,"label":label,"kind":"step_sequencer","step_count":steps})
                         },
                         PlaneControl::Trigger { id,label,.. } => json!({"id":id,"label":label,"kind":"trigger"}),
-                        PlaneControl::PianoRoll { id,label,steps,pitch_min,pitch_max,tracks,sequencer } => {
+                        PlaneControl::PianoRoll { id,label,steps,pitch_min,pitch_max,tracks,sequencer,options } => {
                             let step_count=sequencer.pattern_length(sequencer.active_pattern(),tracks[0]).unwrap_or(*steps);
-                            json!({"id":id,"label":label,"kind":"piano_roll","step_count":step_count,"pitch_min":pitch_min,"pitch_max":pitch_max,"voices":tracks.len()})
+                            json!({"id":id,"label":label,"kind":"piano_roll","step_count":step_count,"pitch_min":pitch_min,"pitch_max":pitch_max,"voices":tracks.len(),"hidden":options.borrow().hidden,"locked":options.borrow().locked})
                         },
                         PlaneControl::DrumGrid { id,label,kit_name,steps,lanes,.. } => {
                             let rows=lanes.iter().map(|lane| json!({"id":lane.id,"label":lane.label,"note":lane.note})).collect::<Vec<_>>();
@@ -856,14 +922,22 @@ impl Application {
                     } => {
                         let pattern = sequencer.active_pattern();
                         let step_count = sequencer.pattern_length(pattern, tracks[0]).unwrap_or(16);
+                        let tuning = sequencer.note_editor(tracks[0]);
+                        let settings = tuning.map(|(_, settings)| settings).unwrap_or_default();
                         let notes = sequencer
                             .note_events(pattern, tracks[0])
                             .into_iter()
-                            .map(|note| json!({"id":note.id,"step":note.step,"pitch":note.pitch,"velocity":note.velocity,"duration":note.duration,"legato":note.legato}))
+                            .map(|note| {
+                                let pitch = tuning
+                                    .filter(|(_, settings)| settings.keyed)
+                                    .and_then(|(reference, settings)| reference.degree(note.pitch).and_then(|degree| settings.pitch(degree)))
+                                    .unwrap_or(note.pitch);
+                                json!({"id":note.id,"step":note.step,"pitch":pitch,"velocity":note.velocity,"duration":note.duration,"legato":note.legato})
+                            })
                             .collect::<Vec<_>>();
                         (
                             id,
-                            json!({"pattern":pattern,"step_count":step_count,"notes":notes,"position":sequencer.current_step()}),
+                            json!({"pattern":pattern,"step_count":step_count,"notes":notes,"position":sequencer.note_editor_position(tracks[0]),"clock_divider":settings.clock_divider.unwrap_or(1),"mono":tracks.len() == 1 || settings.mono,"tonic":settings.tonic,"minor":settings.minor,"keyed":settings.keyed,"transpose":settings.transpose}),
                         )
                     }
                     PlaneControl::DrumGrid {
@@ -1047,15 +1121,47 @@ impl Application {
                 Ok(())
             }
             (
+                Some("piano.configure"),
+                PlaneControl::PianoRoll {
+                    sequencer,
+                    tracks,
+                    options,
+                    ..
+                },
+            ) => {
+                let field = message
+                    .get("field")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let options = options.borrow();
+                if options.hidden.contains(field) || options.locked.contains(field) {
+                    return Err(DispatchError::forbidden("Editor setting is locked"));
+                }
+                configure_piano_roll(
+                    &sequencer,
+                    &tracks,
+                    field,
+                    &message["value"],
+                    message["pattern"].as_u64(),
+                )
+                .map_err(DispatchError::bad_request)
+            }
+            (
                 Some(kind @ ("note.create" | "note.update" | "note.delete")),
                 PlaneControl::PianoRoll {
                     sequencer,
                     tracks,
                     pitch_min,
                     pitch_max,
+                    options,
                     ..
                 },
             ) => {
+                if options.borrow().locked.contains("notes")
+                    || options.borrow().hidden.contains("notes")
+                {
+                    return Err(DispatchError::forbidden("Note editing is locked"));
+                }
                 let pattern = message
                     .get("pattern")
                     .and_then(Value::as_u64)
@@ -1069,6 +1175,19 @@ impl Application {
                     .ok_or_else(|| {
                         DispatchError::bad_request("unknown piano-roll pattern length")
                     })?;
+                let parse = |id| {
+                    let mut note = parse_note_command(message, id, pitch_min, pitch_max)?;
+                    if let Some((reference, settings)) = sequencer
+                        .note_editor(tracks[0])
+                        .filter(|(_, settings)| settings.keyed)
+                    {
+                        note.pitch = settings
+                            .degree(note.pitch)
+                            .and_then(|degree| reference.pitch(degree))
+                            .ok_or_else(|| "Note must be in the selected key".to_owned())?;
+                    }
+                    Ok::<_, String>(note)
+                };
                 let id = message
                     .get("id")
                     .and_then(Value::as_u64)
@@ -1091,7 +1210,7 @@ impl Application {
                                 .unwrap_or(0)
                                 .checked_add(1)
                                 .ok_or_else(|| "note ID space exhausted".to_owned())?;
-                            notes.push(parse_note_command(message, next, pitch_min, pitch_max)?);
+                            notes.push(parse(next)?);
                             Ok(())
                         }
                         "note.update" => {
@@ -1100,7 +1219,7 @@ impl Application {
                                 .iter_mut()
                                 .find(|note| note.id == id)
                                 .ok_or_else(|| "unknown note ID".to_owned())?;
-                            *note = parse_note_command(message, id, pitch_min, pitch_max)?;
+                            *note = parse(id)?;
                             Ok(())
                         }
                         _ => unreachable!(),
@@ -1648,6 +1767,7 @@ impl ControlExecutor {
                             | "note.create"
                             | "note.update"
                             | "note.delete"
+                            | "piano.configure"
                             | "pattern.select"
                             | "adsr.set"
                             | "preset.select"

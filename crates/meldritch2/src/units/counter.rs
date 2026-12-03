@@ -124,6 +124,12 @@ mod tests {
     }
 }
 
+pub(crate) fn divide_pulse(phase: &mut u16, divisor: u16) -> bool {
+    let passed = *phase == 0;
+    *phase = (*phase + 1) % divisor;
+    passed
+}
+
 /// Pass every Nth input pulse, preserving its high time. Divide-by-one is
 /// transparent. A reset rising edge clears the phase and suppresses that pulse.
 fn divide_clock(state: &mut [f64], input: &[f64], params: &[f64], rate: f64, out: &mut [f64]) {
@@ -134,8 +140,9 @@ fn divide_clock(state: &mut [f64], input: &[f64], params: &[f64], rate: f64, out
         state[0] = 0.0;
         state[3] = 0.0;
     } else if high && state[1] == 0.0 {
-        state[3] = f64::from(state[0] == 0.0);
-        state[0] = (state[0] + 1.0) % divisor;
+        let mut phase = state[0] as u16;
+        state[3] = f64::from(divide_pulse(&mut phase, divisor as u16));
+        state[0] = f64::from(phase);
     }
     state[1] = f64::from(high);
     state[2] = f64::from(reset);
