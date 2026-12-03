@@ -428,10 +428,7 @@ impl Application {
         performance: Option<&crate::model::Performance>,
         screens: &[crate::model::Screen],
     ) -> Result<Self, String> {
-        let mut app = Self::new(ServerConfig {
-            port: 0,
-            ..ServerConfig::default()
-        });
+        let mut app = Self::new(ServerConfig::default());
         app.name = name.replace(['-', '_'], " ");
         app.websocket = Some(WebSocketCallbacks {
             path: "/performance".into(),
@@ -2122,7 +2119,7 @@ impl NetworkSpec {
 }
 
 async fn run_server(
-    shared: Shared,
+    mut shared: Shared,
     spec: NetworkSpec,
     shutdown: oneshot::Receiver<()>,
     ready: SyncSender<Result<SocketAddr, String>>,
@@ -2145,6 +2142,7 @@ async fn run_server(
             }
         };
     let address = listener.local_addr().map_err(|error| error.to_string())?;
+    shared.config.port = address.port();
     let mut router = Router::new()
         .route("/", get(index))
         .route("/api/browser-config", get(browser_config))
@@ -2683,9 +2681,11 @@ fn origin_allowed(config: &ServerConfig, headers: &HeaderMap) -> bool {
     if !config.allowed_origins.is_empty() {
         return config.allowed_origins.contains(origin);
     }
-    origin == format!("http://{}:{}", config.host, config.port)
-        || (config.port == 0
-            && (origin.starts_with("http://127.0.0.1:") || origin.starts_with("http://localhost:")))
+    let Ok(ip) = config.host.parse::<IpAddr>() else {
+        return false;
+    };
+    origin == format!("http://{}", SocketAddr::new(ip, config.port))
+        || (ip.is_loopback() && origin == format!("http://localhost:{}", config.port))
 }
 
 fn validate_config(config: &ServerConfig) -> Result<(), String> {
@@ -2906,4 +2906,31 @@ fn sanitize_lua_error(error: &mlua::Error) -> String {
         .next()
         .unwrap_or("Lua error")
         .replace('\\', "/")
+}
+
+#[cfg(test)]
+mod origin_tests {
+    use super::*;
+
+    #[test]
+    fn default_loopback_origins_include_localhost_on_the_server_port() {
+        let mut config = ServerConfig::default();
+        assert_eq!(config.port, 8080);
+        let mut headers = HeaderMap::new();
+        for origin in ["http://127.0.0.1:8080", "http://localhost:8080"] {
+            headers.insert("origin", origin.parse().unwrap());
+            assert!(origin_allowed(&config, &headers), "{origin}");
+        }
+        for origin in ["http://localhost:8081", "http://example.test:8080"] {
+            headers.insert("origin", origin.parse().unwrap());
+            assert!(!origin_allowed(&config, &headers), "{origin}");
+        }
+        config
+            .allowed_origins
+            .insert("https://studio.example.test".into());
+        headers.insert("origin", "http://localhost:8080".parse().unwrap());
+        assert!(!origin_allowed(&config, &headers));
+        headers.insert("origin", "https://studio.example.test".parse().unwrap());
+        assert!(origin_allowed(&config, &headers));
+    }
 }

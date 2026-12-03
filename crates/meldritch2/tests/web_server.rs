@@ -878,9 +878,14 @@ fn note_planes_authorize_edits_project_envelopes_and_schedule_patterns() {
 
     let client = thread::spawn(move || {
         tokio::runtime::Runtime::new().unwrap().block_on(async move {
-            let (mut drummer, _) = connect_async(format!("ws://{address}/performance"))
-                .await
+            let mut request = format!("ws://{address}/performance")
+                .into_client_request()
                 .unwrap();
+            request.headers_mut().insert(
+                "origin",
+                format!("http://localhost:{}", address.port()).parse().unwrap(),
+            );
+            let (mut drummer, _) = connect_async(request).await.unwrap();
             let guest: Value = serde_json::from_str(
                 drummer.next().await.unwrap().unwrap().to_text().unwrap(),
             )

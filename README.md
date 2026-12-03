@@ -105,9 +105,9 @@ an application shortcut such as `bin/groovebox` or
 `MELDRITCH_UI_ROOT` if either checkout is elsewhere.
 
 The terminal header keeps the browser URL visible throughout the performance.
-Applications with an authored server use its configured address. The other
-shortcuts open a loopback listener on an available port, with grouped browser
-controls and sequencer widgets.
+Shortcuts default to `http://127.0.0.1:8080/`. Applications can configure their
+own address. Shortcuts for applications without an authored server provide
+grouped browser controls and sequencer widgets on loopback.
 
 Press **F11** for grouped parameters and **F12** for the current screen’s
 instructions. Use **Ctrl–Left/Right** to select a parameter group and

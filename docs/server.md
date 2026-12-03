@@ -530,17 +530,22 @@ Reconnection restores the current schema, pattern, controls, trigger serials,
 and revision.
 
 The pitched-note demonstration adds two named patterns, chords, editable bass
-and lead piano rolls, amplitude/filter ADSRs, and quantized selection:
+and lead piano rolls, amplitude/filter ADSRs, and quantized selection. With
+`meldritch-lua` and `meldritch-ui` checked out alongside the engine, launch it
+from the engine checkout.
 
 ```sh
-cargo run -p meldritch2 -- perform \
-  /path/to/meldritch-lua/applications/note-performance
+bin/note-performance
 ```
 
-Use the same four demo credentials. `drummer-demo-token` receives the kick,
-bass, fill and pattern surface; `synth-demo-token` receives the chord roll,
-both envelopes and filter controls; `leader-demo-token` receives both planes;
-`observer-demo-token` receives both read-only. An offline reference render is:
+Open `http://localhost:8080/` and choose a musician, or open a direct link.
+
+- Drummer gets the kick, bass, fill, and pattern controls. [Join as drummer](http://localhost:8080/#credential=drummer-demo-token)
+- Synth gets the chord roll, both envelopes, and filter controls. [Join as synth](http://localhost:8080/#credential=synth-demo-token)
+- Leader gets both control planes. [Join as leader](http://localhost:8080/#credential=leader-demo-token)
+- Observer gets both planes with read-only access. [Join as observer](http://localhost:8080/#credential=observer-demo-token)
+
+To render an offline reference, run:
 
 ```sh
 cargo run -p meldritch2 -- render \
