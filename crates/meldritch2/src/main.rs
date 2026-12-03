@@ -189,7 +189,7 @@ fn main() {
     let mut args = env::args().skip(1);
     let Some(first) = args.next() else {
         eprintln!(
-            "usage: meldritch2 GRAPH.lua [--set=MODULE.PARAM=VALUE] | meldritch2 devices | meldritch2 midi-ports | meldritch2 midi-sniff PORT [SECONDS] | meldritch2 render GRAPH.lua OUTPUT.wav SECONDS [--workers=N|--scalar] | meldritch2 play GRAPH.lua SECONDS [--device=INDEX] | meldritch2 perform GRAPH.lua [--device=INDEX] [--midi=INDEX]\nAudio and controller names may instead be configured in Lua with graph:devices {{ audio_output = NAME, midi_input = NAME, midi_controls = {{ NAME, ... }}, apc_mini = NAME }}."
+            "usage: meldritch2 GRAPH.lua [--set=MODULE.PARAM=VALUE] | meldritch2 devices | meldritch2 midi-ports | meldritch2 midi-sniff PORT [SECONDS] | meldritch2 render GRAPH.lua OUTPUT.wav SECONDS [--workers=N|--scalar] | meldritch2 play GRAPH.lua SECONDS [--device=INDEX] | meldritch2 perform APPLICATION [--check | [--device=INDEX] [--midi=INDEX]]\nAudio and controller names may instead be configured in Lua with graph:devices {{ audio_output = NAME, midi_input = NAME, midi_controls = {{ NAME, ... }}, apc_mini = NAME }}."
         );
         process::exit(2);
     };
@@ -372,8 +372,11 @@ fn main() {
         };
         let mut device_arg = None;
         let mut midi_index = None;
+        let mut check = false;
         for argument in args {
-            if argument.starts_with("--device=") {
+            if argument == "--check" && !check {
+                check = true;
+            } else if argument.starts_with("--device=") {
                 if device_arg.replace(argument).is_some() {
                     eprintln!("--device may appear only once");
                     process::exit(2);
@@ -391,6 +394,20 @@ fn main() {
                 eprintln!("unknown perform option '{argument}'");
                 process::exit(2);
             }
+        }
+        if check {
+            if device_arg.is_some() || midi_index.is_some() {
+                eprintln!("--check cannot be combined with --device or --midi");
+                process::exit(2);
+            }
+            match load_program(&path).and_then(|program| compile(program.graph())) {
+                Ok(_) => println!("startup check passed for {path}"),
+                Err(error) => {
+                    eprintln!("{error}");
+                    process::exit(1);
+                }
+            }
+            return;
         }
         let result = load_program(&path).and_then(|program| {
             let configured_midi = program.graph().devices.midi_input.clone();

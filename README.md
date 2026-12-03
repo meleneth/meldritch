@@ -104,6 +104,12 @@ an application shortcut such as `bin/groovebox` or
 `bin/self-reproducing-playground`. Set `MELDRITCH_LUA_ROOT` or
 `MELDRITCH_UI_ROOT` if either checkout is elsewhere.
 
+After building the engine, run `python3 tools/check-applications.py` to load
+and compile every application manifest in the Lua checkout before opening
+audio or MIDI devices. The full run uses the installed plugins and presets.
+Use `--portable` to skip applications that declare VST3 and select the native
+Self-Reproducing Playground voices. Use `--engine` to select another build.
+
 ```sh
 cargo run -p meldritch2 -- /path/to/meldritch-lua/examples/engine/01-basic.lua
 cargo run -p meldritch2 -- perform /path/to/meldritch-lua/applications/groovebox
